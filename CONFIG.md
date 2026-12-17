@@ -113,6 +113,33 @@ Regions can be removed, for example:
 region remove another-region
 ```
 
+## Reboot diagnostics
+
+Use the privileged CLI command `bootlog` for live readings. Use `bootlog 1` for
+the last checkpoint from a previous boot, or `bootlog 2` and `bootlog 3` for
+older boots. A dash means the measurement is unavailable.
+
+| Field | Meaning |
+| --- | --- |
+| `fw` | Firmware version (first 24 characters) |
+| `reset` | Decimal reset reason **starting** this boot, as seen after the bootloader |
+| `up` | Uptime in seconds at sampling time |
+| `minmv` | Lowest sampled battery voltage in mV |
+| `rx`, `tx` | Uptime in seconds of last packet reception and transmission |
+| `err` | Packet error count |
+| `saves` | Successful configuration updates since startup |
+
+On nRF52840, `reset` is the RESETREAS bit mask (1 pin, 2 watchdog, 4 software,
+8 lockup). Flags can combine and zero means no flags were available. On ESP32-S3
+this is the current CPU's HAL SocResetReason code (e.g. 3 software, 7 main
+watchdog 0). A bootloader can clear flags before the application starts.
+
+The battery task atomically saves the first checkpoint after five minutes and
+refreshes it at most once every six hours, skipping low-voltage warnings.
+Only boots that reached a successful checkpoint appear in the history.
+These are lower bounds on runtime. A reset can lose activity since the last
+checkpoint. Neither reading the log nor receiving a packet writes to flash.
+
 ## Wi-Fi
 
 MCRS can connect to Wi-Fi for Telnet administration, automatic time sync and OTA updates.

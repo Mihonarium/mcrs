@@ -75,6 +75,11 @@ pub trait Platform {
     /// A new delay. Each task that waits gets its own.
     fn delay(&self) -> Self::Delay;
 
+    /// Raw reset flags or reason code, sampled once during startup.
+    fn take_reset_reason(&self) -> Option<u32> {
+        None
+    }
+
     /// Milliseconds since boot.
     fn now_millis(&self) -> u64;
 
@@ -113,8 +118,13 @@ pub trait Platform {
     /// Boards without Wi-Fi report no connection.
     fn wifi_status(
         &self,
-    ) -> impl Future<Output = Option<(alloc::string::String, Option<core::net::Ipv4Addr>, Option<i32>)>>
-    {
+    ) -> impl Future<
+        Output = Option<(
+            alloc::string::String,
+            Option<core::net::Ipv4Addr>,
+            Option<i32>,
+        )>,
+    > {
         async { None }
     }
 }

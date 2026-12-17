@@ -899,6 +899,8 @@ async fn handle_command<P: Platform, S: Storage>(
                 String::from("Error: expected hibernate <minutes> (1..44640 whole minutes)")
             }
         }
+        "bootlog" => context.bootlog_text(command),
+        command if command.starts_with("bootlog ") => context.bootlog_text(command),
         "reboot" => {
             if !request.privilege.is_privileged() {
                 denied_text()
@@ -2546,6 +2548,8 @@ mod tests {
             "reapply profile",
             "erase config",
             "reboot",
+            "bootlog",
+            "bootlog 1",
             "hibernate 60",
         ] {
             for request in authenticated {

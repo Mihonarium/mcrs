@@ -73,6 +73,13 @@ impl Platform for NrfPlatform {
         Delay
     }
 
+    fn take_reset_reason(&self) -> Option<u32> {
+        // RESETREAS flags accumulate until acknowledged by writing ones.
+        let flags = POWER.resetreas().read();
+        POWER.resetreas().write_value(flags);
+        Some(flags.0)
+    }
+
     fn now_millis(&self) -> u64 {
         Instant::now().as_millis()
     }

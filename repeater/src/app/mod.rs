@@ -1,5 +1,6 @@
 pub(crate) mod acl;
 pub(crate) mod battery;
+mod bootlog;
 pub mod cli;
 pub mod config;
 mod crypto;
@@ -121,6 +122,7 @@ pub struct AppContext<P, S> {
     pub platform: P,
     config: AppMutex<config::AppConfig>,
     storage: AppMutex<S>,
+    bootlog: bootlog::BootLog,
     memory: crate::memory::MemoryProfile,
     neighbours: AppMutex<neighbours::NeighbourTable>,
     remote_logins: AppMutex<remote::RemoteLoginTable>,
@@ -159,11 +161,12 @@ pub struct AppContext<P, S> {
 }
 
 impl<P: Platform, S: Storage> AppContext<P, S> {
-    pub(crate) fn new(platform: P, config: config::AppConfig, storage: S) -> Self {
+    pub(crate) fn new(platform: P, config: config::AppConfig, mut storage: S) -> Self {
         let started_at_ms = platform.now_millis();
         let memory = platform.memory_profile();
 
         Self {
+            bootlog: bootlog::BootLog::load(&mut storage, platform.take_reset_reason()),
             platform,
             config: Mutex::new(config),
             storage: Mutex::new(storage),
@@ -273,7 +276,11 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         }
         drop(logins);
         let mut storage = self.storage.lock().await;
-        Ok(config.save(&mut *storage)?)
+        config.save(&mut *storage)?;
+        self.bootlog
+            .saves
+            .set(self.bootlog.saves.get().saturating_add(1));
+        Ok(())
     }
 
     pub async fn reset_config(&self) -> Result<(), crate::platform::storage::Error> {
@@ -478,7 +485,16 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         );
     }
 
+    fn uptime_seconds(&self) -> u32 {
+        let ms = self
+            .platform
+            .now_millis()
+            .saturating_sub(self.started_at_ms);
+        (ms / 1000).min(u64::from(u32::MAX)) as u32
+    }
+
     fn record_packet_received(&self, rssi: i16, snr_quarters: i16) {
+        self.bootlog.last_rx.set(Some(self.uptime_seconds()));
         self.packets_received
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.saturating_add(1))
@@ -490,6 +506,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
     }
 
     fn record_packet_sent(&self) {
+        self.bootlog.last_tx.set(Some(self.uptime_seconds()));
         self.packets_sent
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 Some(count.saturating_add(1))

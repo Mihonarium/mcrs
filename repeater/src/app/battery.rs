@@ -63,6 +63,8 @@ pub(crate) async fn run<P, S, B>(
             return;
         }
 
+        context.checkpoint(reading, voltage_warning_mv).await;
+
         if matches!(
             select(
                 context.lowvoltage_changed.wait(),

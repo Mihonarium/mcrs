@@ -453,6 +453,10 @@ impl Platform for EspPlatform {
         esp::radio_delay()
     }
 
+    fn take_reset_reason(&self) -> Option<u32> {
+        esp_hal::system::reset_reason().map(|reason| reason as u32)
+    }
+
     fn now_millis(&self) -> u64 {
         esp::now_millis()
     }
