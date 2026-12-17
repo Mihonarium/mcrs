@@ -185,3 +185,6 @@ fn log_effective_config(config: &AppConfig) {
         info!("{}", line);
     }
 }
+
+#[cfg(test)]
+mod sim;

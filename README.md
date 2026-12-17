@@ -117,6 +117,10 @@ The firmware has some opinionated defaults when compared to the official repeate
   which repeaters can hear which other repeaters, so that anyone can help to improve coverage
   when needed.
 
+### Offline mesh simulation
+
+See [SIMULATION.md](SIMULATION.md) for host tests, network scenarios and the stock MeshCore compatibility check.
+
 ### Licence
 
 MIT. Copyright © 2026 Neil Alexander.
