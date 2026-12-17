@@ -23,6 +23,29 @@ def channel(key):
     return hashlib.sha256(key).digest()[:1]
 
 
+def size_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--short", action="store_true", help="At most 41 UTF-8 bytes of name plus text"
+    )
+    group.add_argument(
+        "--compact",
+        type=int,
+        choices=(16, 32),
+        help="Maximum ciphertext bytes including padding",
+    )
+
+
+def check_size(opts, frame):
+    limit = getattr(opts, "compact", None) or (
+        48 if getattr(opts, "short", False) else 64
+    )
+    if len(frame) > limit + 5:
+        raise ValueError(
+            f"Use at most {limit - 7} UTF-8 bytes total for name and message"
+        )
+
+
 def seal(key, name, message, stamp):
     body = stamp.to_bytes(4, "little") + b"\0" + f"{name}: {message}".encode()
     if (
@@ -118,10 +141,7 @@ def session(port, opts, key):
             stamp = max(int(time.time()), last_stamp + 1)
             try:
                 frame = seal(key, opts.name, message, stamp)
-                if opts.short and len(frame) > 53:
-                    raise ValueError(
-                        "Short mode allows 41 UTF-8 bytes total for name and message"
-                    )
+                check_size(opts, frame)
             except ValueError as e:
                 print(e, flush=True)
             else:
@@ -154,9 +174,7 @@ def main():
         "--key", type=Path, help="Local file containing a hex channel key"
     )
     parser.add_argument("--name")
-    parser.add_argument(
-        "--short", action="store_true", help="Limit ciphertext to 48 bytes"
-    )
+    size_options(parser)
     parser.add_argument(
         "--access", action="store_true", help="Refresh synchronized listening windows"
     )

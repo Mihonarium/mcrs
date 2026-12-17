@@ -56,7 +56,7 @@ def edges(g, n, seed):
     return "".join(out)
 
 
-def trial(args):
+def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=False):
     exe, n, g, seed, pace, mode = args
     env = {
         k: v
@@ -64,7 +64,7 @@ def trial(args):
         if not k.startswith("MCRS_") and k not in ("STOCK", "MIX")
     }
     with tempfile.NamedTemporaryFile("w") as f:
-        f.write(edges(g, n, seed))
+        f.write(edges(g, n, seed) if custom_edges is None else custom_edges)
         f.flush()
         env.update(
             MCRS_EDGES=f.name,
@@ -97,6 +97,11 @@ def trial(args):
             env["MCRS_ALT_STOCK"] = "1"
         if mode == "guarded":
             env.update(MCRS_ECHO_GUARD="1", MCRS_ACCESS_PHASE="0")
+        env.update(overrides or {})
+        if roof_origin:
+            params = env["MCRS_SIM"].split()
+            params[11] = str(n)
+            env["MCRS_SIM"] = " ".join(params)
         raw = subprocess.check_output(
             [
                 exe,
@@ -117,8 +122,8 @@ def trial(args):
             if typ == "origin":
                 origins[k] = (i, t)
                 seen[k] = {}
-            elif i < n and i != origins[k][0]:
-                seen[k].setdefault(i, t - origins[k][1])
+            elif (diversity or i < n) and i % n != origins[k][0] % n:
+                seen[k].setdefault(i % n, t - origins[k][1])
     report = json.loads(raw.split("MCRS_REPORT ")[1].splitlines()[0])
     assert report["sent"] == len(origins) == n
     return [

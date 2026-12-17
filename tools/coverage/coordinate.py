@@ -15,7 +15,7 @@ from pathlib import Path
 import serial
 
 from pacing import boot_id
-from roof import channel, command, seal, unseal
+from roof import channel, check_size, command, seal, size_options, unseal
 from tdma import SLOT, Codec, Node
 
 
@@ -146,7 +146,7 @@ def run(port, opt, node, lines):
         elif line.startswith(("/send ", "/urgent ")):
             msg = line.split(" ", 1)[1]
             try:
-                seal(node.codec.text, opt.name, msg, 0)
+                check_size(opt, seal(node.codec.text, opt.name, msg, 0))
             except ValueError as e:
                 print(e, file=sys.stderr)
                 continue
@@ -193,6 +193,7 @@ def main():
     for arg in ("key", "coord-key", "state", "schedule"):
         parser.add_argument("--" + arg, type=Path, required=arg != "schedule")
     parser.add_argument("--name", required=True)
+    size_options(parser)
     parser.add_argument("--echo-guard", action="store_true")
     opt = parser.parse_args()
     paths = [

@@ -5,14 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from meshcore import EventType
+from meshcore.commands.contact import ContactCommands
+from meshcore.events import Event
+
 import checkin
 import pacing
 import paths
 import roof
 from calibrate import backbone
-from meshcore import EventType
-from meshcore.commands.contact import ContactCommands
-from meshcore.events import Event
 from test_tools import Radio
 
 
@@ -182,3 +183,15 @@ class TestRoof(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 paths.Routes(r.path).choose(key, time.time()), "2:11220300"
             )
+
+
+class TestCompact(unittest.TestCase):
+    def test_boundaries(self):
+        for n in (16, 32, 48):
+            opts = SimpleNamespace(compact=n if n < 48 else None, short=n == 48)
+            text = "🔋" + "x" * (n - 12)
+            frame = roof.seal(bytes(16), "A", text, 1)
+            self.assertEqual(len(frame), n + 5)
+            roof.check_size(opts, frame)
+            with self.assertRaises(ValueError):
+                roof.check_size(opts, roof.seal(bytes(16), "A", text + "x", 1))

@@ -9,7 +9,7 @@ import time
 from meshcore import EventType, MeshCore
 
 import pacing
-from roof import seal
+from roof import check_size, seal, size_options
 
 
 def forwarded(raw, expected):
@@ -54,10 +54,7 @@ async def broadcast(mc, index, text, opts, wait=None):
                 break
             stamp = int(time.time())
             encoded = seal(key, name, text, stamp)
-            if opts.short and len(encoded) > 53:
-                raise ValueError(
-                    "Short mode allows 41 UTF-8 bytes total for name and message"
-                )
+            check_size(opts, encoded)
             expected.add(encoded[2:])
             sent = await mc.commands.send_chan_msg(index, text, timestamp=stamp)
             if sent.type != EventType.OK:
@@ -89,7 +86,7 @@ async def main():
         action="store_true",
         help="Allow one fresh broadcast if no matching forward heard",
     )
-    p.add_argument("--short", action="store_true", help="Limit ciphertext to 48 bytes")
+    size_options(p)
     pacing.add_args(p, default=3)
     args = p.parse_args()
     text = sys.stdin.read().strip()
