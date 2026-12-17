@@ -46,6 +46,9 @@ pub(super) struct Port {
     pub tx: RefCell<Vec<Frame>>,
     pub listening: Cell<bool>,
     pub busy: Cell<bool>,
+    pub active_rx: Cell<Option<u64>>,
+    pub rx_guard: bool,
+    pub scan_ms: u64,
     pub drops: Cell<u64>,
     pub errors: Cell<u32>,
     pub duplicates: Cell<u32>,
@@ -70,6 +73,9 @@ impl Port {
             tx: RefCell::default(),
             listening: Cell::default(),
             busy: Cell::default(),
+            active_rx: Cell::default(),
+            rx_guard: false,
+            scan_ms: 0,
             drops: Cell::default(),
             errors: Cell::default(),
             duplicates: Cell::default(),
@@ -214,8 +220,30 @@ impl Radio for Modem {
             snr_quarters,
         }))
     }
-    async fn channel_status(&mut self, _: u64) -> Result<ChannelStatus, ()> {
-        Ok(if self.0.busy.get() {
+    async fn channel_status(&mut self, now_ms: u64) -> Result<ChannelStatus, ()> {
+        let p = &self.0;
+        if p.rx_guard {
+            if !p.rx.borrow().is_empty() {
+                return Ok(ChannelStatus::Receiving { until_ms: now_ms });
+            }
+            if let Some(end) = p.active_rx.get() {
+                // Wake on RX done or at the modeled frame end after a decode failure.
+                let remaining = end.saturating_sub(p.now.get());
+                let wait = remaining.saturating_mul(p.rate()).div_ceil(1_000_000);
+                if wait > 0 {
+                    return Ok(ChannelStatus::Receiving {
+                        until_ms: now_ms.saturating_add(wait),
+                    });
+                }
+            }
+        }
+        let initial = p.busy.get();
+        if p.scan_ms > 0 {
+            p.listening.set(false);
+            p.until(p.now.get() + p.scan_ms).await;
+            p.listening.set(true);
+        }
+        Ok(if initial || p.busy.get() {
             ChannelStatus::Busy
         } else {
             ChannelStatus::Clear
@@ -248,6 +276,11 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     let mut config = AppConfig::load_or_create(&mut flash, defaults);
     if let Some(mode) = port.mode {
         config.set_congestion(mode)
+    }
+    if let Ok(value) = std::env::var("MCRS_SIM_HOPS") {
+        config
+            .set_flood_max_unscoped_hops(value.parse().unwrap())
+            .unwrap();
     }
     config.set_flood_defer(port.defer);
     config.set_repeat_enabled(port.relay);
@@ -303,7 +336,13 @@ fn congestion_cli_persists_and_recovers() {
             .unwrap()
             .text
     };
-    for mode in [Mode::Guard, Mode::Adaptive, Mode::Redundant, Mode::Off] {
+    for mode in [
+        Mode::Guard,
+        Mode::Stock,
+        Mode::Adaptive,
+        Mode::Redundant,
+        Mode::Off,
+    ] {
         assert_eq!(command(&format!("set congestion {}", mode.name())), "OK");
         assert_eq!(command("get congestion"), format!("> {}", mode.name()));
         assert_eq!(
@@ -320,4 +359,31 @@ fn congestion_cli_persists_and_recovers() {
         command("get congestion"),
         format!("> {}", defaults().congestion().name())
     );
+}
+
+#[test]
+fn active_rx_distinguishes_pending_data_and_carrier_busy() {
+    use embassy_futures::block_on;
+    let mut p = Port::new(Rc::new(Cell::new(100)), 0, 3, 0);
+    p.rx_guard = true;
+    let p = Rc::new(p);
+    let mut radio = Modem(
+        p.clone(),
+        crate::app::config::AppConfig::generated_defaults([9; 32]).radio(),
+    );
+    p.busy.set(true);
+    assert!(matches!(
+        block_on(radio.channel_status(30)),
+        Ok(ChannelStatus::Busy)
+    ));
+    p.active_rx.set(Some(150));
+    assert!(matches!(
+        block_on(radio.channel_status(30)),
+        Ok(ChannelStatus::Receiving { until_ms: 80 })
+    ));
+    p.rx.borrow_mut().push_back((vec![1], -92, 12));
+    assert!(matches!(
+        block_on(radio.channel_status(30)),
+        Ok(ChannelStatus::Receiving { until_ms: 30 })
+    ));
 }

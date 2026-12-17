@@ -6,6 +6,7 @@ pub(crate) enum Mode {
     #[default]
     Off,
     Guard,
+    Stock,
     Adaptive,
     Redundant,
 }
@@ -13,6 +14,7 @@ impl Mode {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "off" => Some(Self::Off),
+            "stock" => Some(Self::Stock),
             "guard" => Some(Self::Guard),
             "adaptive" => Some(Self::Adaptive),
             "redundant" => Some(Self::Redundant),
@@ -22,6 +24,7 @@ impl Mode {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Stock => "stock",
             Self::Guard => "guard",
             Self::Adaptive => "adaptive",
             Self::Redundant => "redundant",
@@ -32,6 +35,7 @@ impl Mode {
 #[derive(Default)]
 pub(super) struct Control {
     pub mode: Cell<Mode>,
+    pub retry_at: Cell<u64>,
     // Leaky bucket in milliseconds of recent activity, not a duty-cycle budget.
     pressure: Cell<u32>,
     last: Cell<u64>,
@@ -107,6 +111,7 @@ pub(super) enum Class {
     #[default]
     Normal,
     Flood,
+    Stock(u8),
     Secondary {
         hops: u8,
         width: u8,
@@ -123,6 +128,13 @@ impl Class {
             PayloadKind::GroupText | PayloadKind::GroupData | PayloadKind::Advert
         ) {
             return Self::Normal;
+        }
+        if mode == Mode::Stock {
+            return Self::Stock(
+                packet
+                    .normal_path()
+                    .map_or(1, |p| p.hop_count().max(1) as u8),
+            );
         }
         if mode == Mode::Redundant
             && let Some(path) = packet.normal_path()
@@ -162,6 +174,26 @@ impl Class {
         }
         *witness != id
     }
+}
+
+// MeshCore repeater-v1.19.0 MyMesh.cpp truncates the factor before drawing
+// an inclusive delay. Retain its floating-point rounding for direct packets.
+pub(super) fn stock_delay(airtime: u32, flood: bool, random: u32) -> u32 {
+    let factor = if flood { 0.5_f32 } else { 0.3_f32 };
+    let base = (airtime as f32 * factor) as u32;
+    random % base.saturating_mul(5).saturating_add(1)
+}
+pub(super) fn stock_retry(random: u32) -> u32 {
+    (1 + random % 3) * 120
+}
+
+#[test]
+fn stock_windows() {
+    assert_eq!(stock_delay(201, true, 500), 500);
+    assert_eq!(stock_delay(201, true, 501), 0);
+    assert_eq!(stock_delay(201, false, 301), 0);
+    assert_eq!(stock_delay(0, true, 9), 0);
+    assert_eq!([0, 1, 2, 3].map(stock_retry), [120, 240, 360, 120]);
 }
 
 #[cfg(test)]

@@ -11,6 +11,10 @@ pub(super) struct Air {
     pub shadow: f64,
     pub fec: u64,
     pub ppm: f64,
+    pub sense_symbols: u64,
+    pub slow_db: f64,
+    pub background: u64,
+    pub late_lock: bool,
     seed: u64,
     counters: Vec<u64>,
     signals: Vec<Signal>,
@@ -81,6 +85,10 @@ impl Air {
             shadow: 4.,
             fec: 0,
             ppm: 0.,
+            sense_symbols: 0,
+            slow_db: 0.,
+            background: 0,
+            late_lock: false,
             seed: seed ^ 0x8f21657aab203a54,
             counters: vec![0; n],
             signals: Vec::new(),
@@ -91,10 +99,36 @@ impl Air {
             max_ppm: bw as f64 * 250_000. / f64::from(cfg.receive_frequency_hz),
         }
     }
-    pub fn busy(&self, i: usize) -> bool {
+    // Independent, fixed-grid bursts of external co-channel energy. Split at
+    // boundaries so the outcome doesn't depend on executor polling frequency.
+    const SLOT: u64 = 250;
+    pub fn boundary(&self, t: u64) -> u64 {
+        if self.background == 0 {
+            u64::MAX
+        } else {
+            (t / Self::SLOT + 1) * Self::SLOT
+        }
+    }
+    fn interference(&self, t: u64) -> bool {
+        self.background > 0
+            && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
+    }
+    pub fn busy(&self, i: usize, now: u64) -> bool {
+        if self.interference(now) {
+            return true;
+        }
+        self.signals.iter().any(|s| {
+            s.to == i
+                && s.dbm >= f64::from(self.noise) + self.min_snr
+                && now * 1000 >= s.start + self.sense_symbols * self.symbol
+                && (self.sense_symbols == 0 || !matches!(s.failure, Some(Failure::Offset)))
+        })
+    }
+    pub fn locked_sender(&self, i: usize) -> Option<usize> {
         self.signals
             .iter()
-            .any(|s| s.to == i && s.dbm >= f64::from(self.noise) + self.min_snr)
+            .find(|s| s.to == i && s.locked)
+            .map(|s| s.from)
     }
     pub fn reset(&mut self, id: usize) {
         self.signals.retain(|s| s.from != id && s.to != id);
@@ -118,7 +152,19 @@ impl Air {
                 .get(&(from, to))
                 .copied()
                 .unwrap_or_else(|| -92. + self.shadow * normal(self.seed ^ link));
-            let dbm = mean + self.fade * normal(key);
+            // Slow reciprocal fading is shared across packets within a 30 s epoch.
+            let slow = if self.slow_db == 0. {
+                0.
+            } else {
+                self.slow_db
+                    * normal(
+                        self.seed
+                            ^ link
+                            ^ 0xe9217a0a
+                            ^ (now / 30000).wrapping_mul(0xd1342543de82ef95),
+                    )
+            };
+            let dbm = mean + slow + self.fade * normal(key);
             let failure = if dbm < f64::from(self.noise) + self.min_snr {
                 Some(Failure::Weak)
             } else if (self.oscillator(from) - self.oscillator(to)).abs() > self.max_ppm {
@@ -146,7 +192,12 @@ impl Air {
         if end <= t || self.signals.is_empty() {
             return;
         }
-        let mut total = vec![(0., 0, None); nodes.len()];
+        let background = if self.interference(t) {
+            (10_f64.powf(-9.5), 1, None)
+        } else {
+            (0., 0, None)
+        };
+        let mut total = vec![background; nodes.len()];
         for s in &self.signals {
             let (power, n, _) = &mut total[s.to];
             *power += s.power;
@@ -176,6 +227,15 @@ impl Air {
                 continue;
             }
             if !nodes[s.to].port.listening.get() {
+                // A receiver returning to RX can still acquire six clean symbols.
+                if self.late_lock
+                    && !s.locked
+                    && end * 1000 - s.start + 6 * self.symbol
+                        <= self.preamble - self.symbol * 17 / 4
+                {
+                    s.clean = 0;
+                    continue;
+                }
                 s.failure = Some(Failure::Half);
                 s.locked = false;
                 continue;
@@ -382,8 +442,8 @@ mod tests {
         let mut air = model();
         air.means.insert((0, 1), -140.);
         air.begin(0, &[1, 2], 0);
-        assert!(!air.busy(1));
-        assert!(air.busy(2));
+        assert!(!air.busy(1, 0));
+        assert!(air.busy(2, 0));
         mesh.nodes[2].port.listening.set(false);
         air.step(&mesh.nodes, 0, 150);
         let mut stats = Stats::default();
@@ -395,5 +455,35 @@ mod tests {
         air.step(&mesh.nodes, 150, 300);
         assert!(air.finish(3, &mut stats, false, 300).is_empty());
         assert_eq!(stats.rf.offset, 1);
+    }
+
+    #[test]
+    fn delayed_sensing_and_late_preamble() {
+        let mut air = model();
+        air.sense_symbols = 2;
+        air.late_lock = true;
+        let mesh = Mesh::new(3, 3, 42, 0);
+        air.begin(0, &[1], 0);
+        assert!(!air.busy(1, 0));
+        let ready = (2 * air.symbol).div_ceil(1000);
+        assert!(air.busy(1, ready));
+        mesh.nodes[1].port.listening.set(false);
+        let late = 2 * air.symbol / 1000;
+        air.step(&mesh.nodes, 0, late);
+        mesh.nodes[1].port.listening.set(true);
+        air.step(&mesh.nodes, late, 300);
+        assert_eq!(air.finish(0, &mut Stats::default(), false, 300).len(), 1);
+    }
+    #[test]
+    fn external_burst_blocks_equal_power_and_splits_clock() {
+        let mut air = model();
+        assert_eq!(air.boundary(1), u64::MAX);
+        air.background = 1000;
+        assert_eq!(air.boundary(250), 500);
+        assert!(air.busy(1, 0));
+        let mesh = Mesh::new(3, 3, 42, 0);
+        air.begin(0, &[1], 0);
+        air.step(&mesh.nodes, 0, 200);
+        assert!(air.finish(0, &mut Stats::default(), false, 200).is_empty());
     }
 }

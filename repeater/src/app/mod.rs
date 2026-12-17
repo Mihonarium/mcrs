@@ -917,7 +917,22 @@ impl SortedOutboundChannel {
         self.queue.lock(|queue| {
             let q = queue.borrow();
             let head = q.first()?;
-            let index = if head.class != Class::Normal
+            let index = if matches!(head.class, Class::Stock(_)) && head.expires_at_ms > now {
+                // expires_at is enqueue time plus a fixed lifetime.
+                q.iter()
+                    .take_while(|p| p.eligible_at_ms <= now)
+                    .enumerate()
+                    .min_by_key(|(_, p)| {
+                        (
+                            match p.class {
+                                Class::Stock(hops) => hops,
+                                _ => 0,
+                            },
+                            p.expires_at_ms,
+                        )
+                    })
+                    .map_or(0, |(i, _)| i)
+            } else if head.class != Class::Normal
                 && head.eligible_at_ms <= now
                 && now - head.eligible_at_ms < 2000
                 && head.expires_at_ms > now
@@ -1320,6 +1335,7 @@ where
         .await;
     let now_ms = context.platform.now_millis();
     let next = context.outbound.select(now_ms)?;
+    let stock = context.control.mode.get() == congestion::Mode::Stock;
     if now_ms >= next.expires_at_ms || (next.is_forward && !repeat_enabled) {
         if now_ms >= next.expires_at_ms {
             warn!("Outbound packet: dropped, queue lifetime exceeded");
@@ -1330,7 +1346,7 @@ where
         }
         return None;
     }
-    if next.eligible_at_ms > now_ms {
+    if next.eligible_at_ms > now_ms || (stock && now_ms < context.control.retry_at.get()) {
         return None;
     }
     let required_ms = if duty_cycle_percent >= 100 {
@@ -1351,10 +1367,32 @@ where
         Ok(ChannelStatus::Receiving { until_ms }) => {
             let eligible_at_ms = queued.eligible_at_ms;
             context.outbound.defer_current(queued, eligible_at_ms);
+            let now = context.platform.now_millis();
+            // An immediate deadline means an IRQ must be consumed now.
+            // Otherwise avoid synchronizing transmitters on the RX-done edge.
+            if stock && until_ms > now {
+                let next = now.saturating_add(u64::from(congestion::stock_retry(
+                    context.platform.random_u32(),
+                )));
+                context.control.retry_at.set(next);
+                return Some(next);
+            }
             return Some(until_ms);
         }
         Ok(ChannelStatus::Busy) if queued.cad_attempts + 1 < CAD_MAX_ATTEMPTS => {
             context.control.observe(context.platform.now_millis(), 100);
+            if stock {
+                // A busy channel blocks all sends, including packets arriving during backoff.
+                let until = context.platform.now_millis().saturating_add(u64::from(
+                    congestion::stock_retry(context.platform.random_u32()),
+                ));
+                context.control.retry_at.set(until);
+                queued.cad_attempts += 1;
+                let at = queued.eligible_at_ms;
+                context.outbound.defer_current(queued, at);
+                // CAD leaves the SX1262 in standby. Use the normal RX restart path.
+                return None;
+            }
             let delay_ms = cad_busy_backoff_ms(
                 radio_config.packet_airtime_ms(queued.packet.len()),
                 radio_config.symbol_time_ms(),
@@ -1515,6 +1553,11 @@ where
         }
         return RadioWait::OutboundDue;
     };
+    let budget_ready_ms = if context.control.mode.get() == congestion::Mode::Stock {
+        budget_ready_ms.max(context.control.retry_at.get())
+    } else {
+        budget_ready_ms
+    };
     if next.is_some_and(|queued| {
         now_ms >= queued.expires_at_ms
             || (queued.eligible_at_ms <= now_ms && now_ms >= budget_ready_ms)
@@ -1584,8 +1627,16 @@ async fn apply_repeater_rules<P: Platform, S: Storage>(
             let airtime_ms = context
                 .with_config(|config| config.radio().packet_airtime_ms(encoded.len()))
                 .await;
-            let delay_ms =
-                forwarding_delay_ms(signature, node_hash, airtime_ms).saturating_add(wait_ms);
+            let delay_ms = if context.control.mode.get() == congestion::Mode::Stock {
+                congestion::stock_delay(
+                    airtime_ms,
+                    packet.route_type.is_flood(),
+                    context.platform.random_u32(),
+                )
+            } else {
+                forwarding_delay_ms(signature, node_hash, airtime_ms)
+            }
+            .saturating_add(wait_ms);
             match context.enqueue_ack_forward(packet, signature, delay_ms, multi_acks) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1632,7 +1683,9 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
                 let airtime = config.radio().packet_airtime_ms(encoded_len);
                 let legacy =
                     flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
-                let delay = if class != Class::Normal
+                let delay = if config.congestion() == congestion::Mode::Stock {
+                    congestion::stock_delay(airtime, true, context.platform.random_u32())
+                } else if class != Class::Normal
                     && config.congestion() != congestion::Mode::Guard
                     && !config.flood_defer()
                 {
@@ -1660,7 +1713,11 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         let airtime_ms = context
             .with_config(|config| config.radio().packet_airtime_ms(encoded_len))
             .await;
-        forwarding_delay_ms(signature, node_hash, airtime_ms)
+        if context.control.mode.get() == congestion::Mode::Stock {
+            congestion::stock_delay(airtime_ms, false, context.platform.random_u32())
+        } else {
+            forwarding_delay_ms(signature, node_hash, airtime_ms)
+        }
     };
     match context.enqueue_forward(encoded, delay_ms, signature, class) {
         Ok(true) => {}
@@ -2138,6 +2195,20 @@ mod tests {
             is_forward: false,
             class: Class::Normal,
         }
+    }
+
+    #[test]
+    fn stock_prefers_short_ready_paths() {
+        let queue = SortedOutboundChannel::new(4);
+        for (t, h) in [(0, 5), (20, 2), (40, 1)] {
+            let mut item = queued(t);
+            item.class = Class::Stock(h);
+            item.expires_at_ms = t + 30000;
+            queue.try_send(item).unwrap();
+        }
+        assert_eq!(queue.select(25).unwrap().index, 1);
+        assert_eq!(queue.select(4000).unwrap().index, 2);
+        assert_eq!(queue.select(30000).unwrap().index, 0);
     }
 
     #[test]

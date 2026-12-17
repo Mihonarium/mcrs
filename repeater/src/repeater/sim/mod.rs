@@ -184,6 +184,11 @@ impl Mesh {
                 seed ^ seed.rotate_left(29) ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
             let mut port = Port::new(time.clone(), id, radio_seed, ppm);
             port.defer = deferred.contains(&id);
+            port.rx_guard = std::env::var("MCRS_RX_GUARD").as_deref() == Ok("1");
+            port.scan_ms = std::env::var("MCRS_SCAN")
+                .ok()
+                .map(|s| s.parse().unwrap())
+                .unwrap_or(0);
             port.mode = mode(id);
             port.relay = relays.is_none_or(|ids| ids.contains(&id));
             let port = Rc::new(port);
@@ -430,9 +435,18 @@ impl Mesh {
                             && self.cut.is_none_or(|k| (i < k) == (f.frame.from < k))
                     })
                 },
-                |rf| rf.busy(i),
+                |rf| rf.busy(i, now),
             );
             node.port.busy.set(busy);
+            if node.port.rx_guard {
+                let end = self
+                    .air
+                    .as_ref()
+                    .and_then(|rf| rf.locked_sender(i))
+                    .and_then(|from| self.flights.iter().find(|f| f.frame.from == from))
+                    .map(|f| f.frame.end);
+                node.port.active_rx.set(end);
+            }
             starts.extend(node.poll());
             self.stats.peak_queue = self.stats.peak_queue.max(node.port.queued.get());
         }
@@ -487,6 +501,7 @@ impl Mesh {
                 }
             }
             if let Some(rf) = &mut self.air {
+                next = next.min(rf.boundary(t));
                 rf.step(&self.nodes, t, next)
             }
             let dt = next - t;

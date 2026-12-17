@@ -268,6 +268,18 @@ fn report() {
         rf.fade = fade.into();
         rf.fec = fec as u64;
         rf.ppm = ppm.into();
+        if let Ok(extra) = env::var("MCRS_CHANNEL") {
+            let [sense, slow, background, late]: [u64; 4] = extra
+                .split_whitespace()
+                .map(|v| v.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            rf.sense_symbols = sense;
+            rf.slow_db = slow as f64;
+            rf.background = background;
+            rf.late_lock = late != 0;
+        }
         for n in &m.nodes {
             n.port.noise.set(noise)
         }
@@ -293,11 +305,16 @@ fn report() {
     let mut events = BTreeMap::<u64, Events>::new();
     let end = seconds * 1000;
     let schedule = env::var("MCRS_SCHEDULE").unwrap_or_default();
+    let window = env::var("MCRS_WINDOW")
+        .ok()
+        .map(|s| s.parse::<u64>().unwrap())
+        .unwrap_or(interval * 1000);
+    assert!((1..=interval * 1000).contains(&window));
     let mut source_seed = seed ^ 0xae71c5506319;
     for t in (0..end).step_by(interval as usize * 1000) {
         for i in 0..burst {
             let at = t + match schedule.as_str() {
-                "random" => u64::from(random(&mut source_seed)) % (interval * 1000),
+                "random" => u64::from(random(&mut source_seed)) % window,
                 "slots" => i * interval * 1000 / burst,
                 _ => i * spread / (burst - 1).max(1),
             };
@@ -316,6 +333,12 @@ fn report() {
         events.entry(end / 3).or_default().split = true;
         events.entry(heal).or_default().split = true;
     }
+    let lengths: Vec<usize> = env::var("MCRS_LENGTHS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let mut size_seed = seed ^ 0x74eaf5d8;
     let mut seq = 0;
     let mut faults = seed ^ 0x12345678;
     for (
@@ -339,6 +362,9 @@ fn report() {
         }
         for i in send {
             seq += 1;
+            if !lengths.is_empty() {
+                m.text_bytes = lengths[random(&mut size_seed) as usize % lengths.len()];
+            }
             m.send((src + i) as usize % count, (dst + i) as usize % count, seq);
         }
     }
@@ -364,6 +390,12 @@ fn report() {
         r#"{{"id":{i},"down_ms":{},"tx_ms":{},"spent_mwh":{:.3},"remaining_mwh":{:.3},"peers":{:?}}}"#,
         n.down_ms,n.tx_ms,n.spent as f64/HOUR as f64,n.charge as f64/HOUR as f64,n.peers
     )).collect::<Vec<_>>().join(",");
+    let mut received = vec![0u64; count];
+    let mut offered = vec![0u64; count];
+    for item in m.probes.values() {
+        offered[item.target] += 1;
+        received[item.target] += u64::from(item.arrived.is_some());
+    }
     let mut s = m.into_stats();
     s.latencies.sort_unstable();
     let c = &s.rf;
@@ -372,7 +404,7 @@ fn report() {
         c.weak, c.offset, c.preamble, c.payload, c.half, c.captured, c.corrected
     );
     println!(
-        r#"MCRS_REPORT {{"suppressed":{suppressed},"reserved":{reserved},"sent":{},"delivered":{},"delivery_pct":{:.3},"p50_ms":{},"p95_ms":{},"after_heal_ms":{},"tx":{},"collided_rx":{},"lost_rx":{},"duplicates":{},"errors":{},"broken_rx":{},"injected_copies":{},"source_drops":{},"peak_queue":{},"restarts":{},"power_cuts":{},"boards":[{}]}}"#,
+        r#"MCRS_REPORT {{"offered":{offered:?},"received":{received:?},"suppressed":{suppressed},"reserved":{reserved},"sent":{},"delivered":{},"delivery_pct":{:.3},"p50_ms":{},"p95_ms":{},"after_heal_ms":{},"tx":{},"collided_rx":{},"lost_rx":{},"duplicates":{},"errors":{},"broken_rx":{},"injected_copies":{},"source_drops":{},"peak_queue":{},"restarts":{},"power_cuts":{},"boards":[{}]}}"#,
         s.sent,
         s.delivered,
         100.0 * s.delivered as f64 / s.sent as f64,

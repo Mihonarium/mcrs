@@ -144,7 +144,7 @@ def main():
         p.add_argument("--" + name.replace("_", "-"), type=int, help=desc)
     p.add_argument(
         "--policy",
-        choices=["off", "guard", "adaptive"],
+        choices=["off", "guard", "stock", "adaptive"],
         default="off",
         help="baseline mode for all boards",
     )
@@ -164,7 +164,66 @@ def main():
     p.add_argument(
         "--drain-ms", type=int, default=0, help="extra time for pending traffic"
     )
+    p.add_argument(
+        "--sense-symbols",
+        type=int,
+        choices=range(17),
+        help="delay detection by this many LoRa symbols",
+    )
+    p.add_argument(
+        "--late-lock",
+        action="store_true",
+        help="allow acquisition when returning to RX during preamble",
+    )
+    p.add_argument(
+        "--slow-db", type=int, help="SD in dB of shared link fade in 30-second blocks"
+    )
+    p.add_argument(
+        "--background",
+        type=int,
+        help="per mille of 250ms slots with external interference at -95 dBm",
+    )
+    p.add_argument(
+        "--sim-hops", type=int, help="override simulated unscoped flood limit (0..63)"
+    )
+    p.add_argument(
+        "--lengths",
+        type=int,
+        nargs="+",
+        help="sample group body sizes in bytes, independently per submission",
+    )
+    p.add_argument(
+        "--window-ms", type=int, help="random submission window within each interval"
+    )
+    p.add_argument(
+        "--rx-guard",
+        action="store_true",
+        help="wait for locked receptions before checking for a busy channel",
+    )
+    p.add_argument(
+        "--scan-ms",
+        type=int,
+        default=0,
+        help="simulated MCRS carrier scan duration (0..100 ms)",
+    )
     a = vars(p.parse_args())
+    if not 0 <= a["scan_ms"] <= 100 or (
+        a["radio"] == "strict" and (a["rx_guard"] or a["scan_ms"])
+    ):
+        p.error("receiver guards and 0..100 ms scan durations require capture mode")
+    if a["radio"] == "strict" and (
+        a["late_lock"]
+        or any(a[k] is not None for k in ("sense_symbols", "slow_db", "background"))
+    ):
+        p.error("channel options require --radio capture")
+    if a["lengths"] and (
+        a["text_bytes"] is not None
+        or any(i < 16 or i > 160 or i % 16 for i in a["lengths"])
+    ):
+        p.error("use --lengths alone with multiples of 16 from 16 to 160")
+    for name, hi in (("sim_hops", 63), ("slow_db", 30), ("background", 1000)):
+        if a[name] is not None and not 0 <= a[name] <= hi:
+            p.error(f"{name} must be in [0, {hi}]")
     if a["radio"] == "strict" and any(a[k] is not None for k in rf_args):
         p.error("RF parameters require --radio capture")
     preset = a.pop("scenario")
@@ -230,6 +289,26 @@ def main():
     ):
         p.error("secondary IDs must be relays in range")
     env = os.environ.copy()
+    env["MCRS_RX_GUARD"] = str(int(opts["rx_guard"]))
+    env["MCRS_SCAN"] = str(opts["scan_ms"])
+    env.pop("MCRS_WINDOW", None)
+    if "window_ms" in opts:
+        if (
+            opts["schedule"] != "random"
+            or not 1 <= opts["window_ms"] <= opts["interval"] * 1000
+        ):
+            p.error(
+                "window-ms requires random scheduling and must fit within one interval"
+            )
+        env["MCRS_WINDOW"] = str(opts["window_ms"])
+    env.pop("MCRS_SIM_HOPS", None)
+    if "sim_hops" in opts:
+        env["MCRS_SIM_HOPS"] = str(opts["sim_hops"])
+    env["MCRS_LENGTHS"] = " ".join(map(str, opts.get("lengths", [])))
+    env["MCRS_CHANNEL"] = " ".join(
+        str(int(opts.get(k, 0)))
+        for k in ("sense_symbols", "slow_db", "background", "late_lock")
+    )
     env["MCRS_POLICY"] = opts["policy"]
     env["MCRS_SECONDARY"] = " ".join(map(str, opts["secondary"]))
     env["MCRS_SCHEDULE"] = opts["schedule"]

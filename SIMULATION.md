@@ -157,7 +157,7 @@ settings and layouts before drawing a deployment inference.
 
 ## Congestion experiments
 
-Use `--policy off|guard|adaptive` and optionally `--secondary 13 14` to
+Use `--policy off|guard|stock|adaptive` and optionally `--secondary 13 14` to
 assign specific relays the redundant mode. Use `--schedule burst|slots|random`
 to choose source timing. See [CONGESTION.md](CONGESTION.md) for paired runs.
 
@@ -220,3 +220,28 @@ Do not extrapolate this role assignment to other graphs. The peak grid at
 380 ms spacing delivered 2,395 of 18,000 probes with defaults and 1,663 with
 nodes 4 and 5 deferred. Longer queues and a busy channel can erase the intended
 spacing. Test each layout before deploying.
+
+## Receiver sensitivity experiments
+
+See [RINGS.md](RINGS.md) for paired stock comparisons. The following options
+are opt-in. The report includes counts offered and received by destination ID.
+
+```sh
+python3 tools/sim.py line --radio capture --schedule random --window-ms 3000 \
+  --lengths 16 32 48 64 96 128 --policy stock --sense-symbols 3 --rx-guard \
+  --scan-ms 5 --late-lock --slow-db 3 --background 20 --sim-hops 8
+```
+
+* `--window-ms` limits independent random submissions within each interval.
+  `--lengths` samples group body sizes uniformly from the supplied list.
+  `--sim-hops` overrides unscoped hop limits in virtual devices only.
+* `--sense-symbols` delays sensing. With a positive delay, out-of-offset
+  signals still interfere but do not assert busy. `--late-lock` allows
+  reception after returning to RX if six whole usable preamble symbols remain.
+* `--rx-guard` distinguishes a locked packet from a busy channel, waking at
+  packet completion. `--scan-ms` temporarily disables MCRS reception during
+  the simulated channel check and samples busy at both ends. This is a
+  sensitivity parameter. Actual CAD and IRQ timing depend on the radio.
+* `--slow-db` sets the standard deviation of a reciprocal Gaussian fade
+  shared for 30 seconds. `--background` sets the probability in thousandths
+  of a shared −95 dBm interferer in each independent 250 ms slot.

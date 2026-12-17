@@ -3049,7 +3049,13 @@ mod tests {
     fn congestion_roundtrip() {
         let mut app = AppConfig::generated_defaults([7; 32]);
         let default = app.congestion();
-        for mode in [Mode::Guard, Mode::Adaptive, Mode::Redundant, Mode::Off] {
+        for mode in [
+            Mode::Guard,
+            Mode::Stock,
+            Mode::Adaptive,
+            Mode::Redundant,
+            Mode::Off,
+        ] {
             app.set_congestion(mode);
             let stored = StoredAppConfig::from_app_config(&app);
             for data in [

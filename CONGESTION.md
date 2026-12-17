@@ -5,6 +5,8 @@ Keep the existing radio preset, paths, packet formats, ACKs and keys.
 There is no new coordination traffic. Changed scheduling can still change
 which packets arrive, especially under load.
 
+See [ring experiments](RINGS.md) for the stock comparison and hardware timing assumptions.
+
 ## Rollout
 
 Record a baseline with `get congestion` showing `off`. Try `set congestion guard`
@@ -22,6 +24,7 @@ Compare tail latency and airtime as well. Use `set congestion off` or
   group floods and adverts leave the last slot free. Other ready traffic,
   including direct packets and ACKs, can pass a waiting flood for up to two
   seconds after it becomes eligible. This cannot preempt an active transmission.
+* **stock** uses stock-style forwarding windows, shorter-path priority for group and advert floods, and queue-wide randomized busy-channel retries. It retains MCRS limits and the guard protections.
 * **adaptive** adds a randomized forwarding delay for group text, group data
   and advert floods. At tier zero the window is 2.5 packet times, bounded
   to 120–5000 ms. As recent RX/TX activity, busy channel checks and queue
