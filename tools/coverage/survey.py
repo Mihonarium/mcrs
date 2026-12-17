@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import serial
-
+from radio_profile import profile
 from roof import channel, command, seal, unseal
 
 
@@ -41,6 +41,13 @@ def parse(key, line):
     }
 
 
+def phase(site, count, now):
+    if not 2 <= count <= 40 or not 0 <= site < count:
+        raise ValueError("Use zero-based site IDs below group size (2–40)")
+    interval = count * 5
+    return 10 + (site * 5 - (now + 10)) % interval, interval
+
+
 def collect(opts):
     key = bytes.fromhex(opts.key.read_text())
     tag = channel(key)
@@ -60,9 +67,18 @@ def collect(opts):
                 flush=True,
             )
 
+        radio = profile(port)
+        if radio["pending"]:
+            raise ValueError("Reboot before surveying")
+        emit("profile", radio=radio, channel=tag.hex())
         start = time.monotonic()
         meter = 0
-        transmit = start + 10
+        initial, interval = (
+            phase(opts.site, opts.slots, time.time())
+            if opts.slots
+            else (10, opts.interval)
+        )
+        transmit = start + initial
         left = opts.send
         try:
             for cmd in ("open " + tag.hex(), "coord " + tag.hex()):
@@ -89,14 +105,17 @@ def collect(opts):
                     if command(port, "send " + frame.hex()) != "queued":
                         raise RuntimeError("Probe queue rejected")
                     emit("queued", tag=token)
-                    transmit = now + opts.interval
+                    transmit += interval
                     left -= 1
                 result = parse(key, command(port, "direct"))
                 if result:
                     emit("received", **result)
                 time.sleep(0.1)
+            if profile(port) != radio:
+                raise RuntimeError("Radio profile changed during survey")
             if left:
                 raise RuntimeError("Incomplete survey")
+            emit("complete")
         finally:
             command(port, "off")
 
@@ -152,7 +171,11 @@ def main():
     collect_p.add_argument("--key", type=Path, required=True)
     collect_p.add_argument("--log", type=Path, required=True)
     collect_p.add_argument("--seconds", type=int, default=600)
-    collect_p.add_argument("--interval", type=int, default=30)
+    timing = collect_p.add_mutually_exclusive_group()
+    timing.add_argument("--interval", type=int, default=30)
+    timing.add_argument(
+        "--slots", type=int, help="UTC five-second slots for N numbered roofs"
+    )
     collect_p.add_argument("--send", type=int, default=0)
     sub.add_parser("merge").add_argument("logs", nargs="+", type=Path)
     o = p.parse_args()
@@ -161,11 +184,14 @@ def main():
         writer.writerow(["tx", "rx", "probe", "rssi", "snr"])
         writer.writerows(summarize(o.logs))
     else:
+        if o.slots is not None:
+            _, o.interval = phase(o.site, o.slots, time.time())
         if (
             not 0 <= o.site <= 9999
             or o.interval < 10
             or o.send < 0
-            or o.seconds < 30 + max(0, o.send - 1) * o.interval
+            or o.seconds
+            < 30 + max(0, o.send - 1 + int(o.slots is not None)) * o.interval
         ):
             p.error("Check site, count, duration and interval (minimum 10 s)")
         collect(o)

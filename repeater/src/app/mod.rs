@@ -122,6 +122,7 @@ type AppMutex<T> = Mutex<CriticalSectionRawMutex, T>;
 
 pub struct AppContext<P, S> {
     pub platform: P,
+    boot_radio: config::RadioConfig,
     config: AppMutex<config::AppConfig>,
     storage: AppMutex<S>,
     memory: crate::memory::MemoryProfile,
@@ -171,6 +172,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
 
         Self {
             platform,
+            boot_radio: config.radio(),
             config: Mutex::new(config),
             storage: Mutex::new(storage),
             memory,
@@ -1848,6 +1850,13 @@ async fn prepare_flood_forward<P: Platform, S: Storage>(
         return ForwardDecision::Drop("not flood routed");
     }
 
+    if context
+        .control
+        .roof
+        .standby(&packet, context.platform.now_millis())
+    {
+        return ForwardDecision::DoNotForward;
+    }
     let captured = if packet.route_type == RouteType::Flood {
         match context
             .with_config(|config| {

@@ -19,6 +19,7 @@ pub(crate) struct Roof {
     inbox: RefCell<VecDeque<Sample>>,
     coordination: Cell<Option<u8>>,
     local: RefCell<VecDeque<Sample>>,
+    standby_until: Cell<u64>,
     dropped: Cell<u32>,
     pub access: Cell<Option<Window>>,
     postponed: Cell<u32>,
@@ -71,6 +72,14 @@ impl Window {
     }
 }
 impl Roof {
+    // Only redundant multi-hop group floods. Keep first-hop access for local clients.
+    pub(super) fn standby(&self, p: &Packet, now: u64) -> bool {
+        now < self.standby_until.get()
+            && p.route_type == RouteType::Flood
+            && matches!(&p.payload, Payload::GroupText(g) if Some(g.channel_hash)==self.channel.get())
+            && p.normal_path().is_some_and(|path| path.hop_count() > 0)
+    }
+
     pub(crate) fn guard(&self, on: bool) {
         let mut state = self.recent.borrow_mut();
         if !on {
@@ -146,9 +155,7 @@ impl Roof {
                     data,
                     rssi,
                     snr,
-                    hops: p
-                        .normal_path()
-                        .map_or(usize::MAX, |path| path.hop_count()),
+                    hops: p.normal_path().map_or(usize::MAX, |path| path.hop_count()),
                 });
             }
             return;
@@ -178,9 +185,7 @@ impl Roof {
             data,
             rssi,
             snr,
-            hops: p
-                .normal_path()
-                .map_or(usize::MAX, |path| path.hop_count()),
+            hops: p.normal_path().map_or(usize::MAX, |path| path.hop_count()),
         });
     }
 }
@@ -212,10 +217,70 @@ fn valid_local(data: &[u8], r: &Roof) -> bool {
         || (data[0] == 0x16 && data[2] == channel))
         && Packet::decode(data).is_ok()
 }
-pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str) -> String {
+pub(super) async fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str) -> String {
     let r = &ctx.control.roof;
     let now = ctx.platform.now_millis();
-    if arg == "off" {
+    if arg == "profile" {
+        let boot = ctx.boot_radio;
+        let (saved, repeat) = ctx.with_config(|c| (c.radio(), c.repeat_enabled())).await;
+        let mut out = String::from("ROOF profile ");
+        for b in ctx.public_key().await {
+            let _ = write!(out, "{b:02x}");
+        }
+        let _ = write!(
+            out,
+            " {} {} {} {} {} {} {} {} {}",
+            boot.receive_frequency_hz,
+            boot.bandwidth.hz(),
+            boot.coding_rate.denominator(),
+            boot.spreading_factor.factor(),
+            boot.transmit_power_dbm,
+            saved.spreading_factor.factor(),
+            saved.transmit_power_dbm,
+            u8::from(saved != boot),
+            u8::from(repeat)
+        );
+        return out;
+    }
+    if let Some(args) = arg.strip_prefix("tune ") {
+        let mut args = args.split_ascii_whitespace();
+        let (Some(sf @ (7 | 8)), Some(tx @ (14 | 18 | 22)), None) = (
+            args.next().and_then(|s| s.parse::<u8>().ok()),
+            args.next().and_then(|s| s.parse::<i32>().ok()),
+            args.next(),
+        ) else {
+            return String::from("ROOF invalid");
+        };
+        let boot = ctx.boot_radio;
+        let mut radio = boot;
+        radio.spreading_factor = if sf == 7 {
+            super::config::SpreadingFactor::Sf7
+        } else {
+            super::config::SpreadingFactor::Sf8
+        };
+        radio.transmit_power_dbm = tx;
+        if radio == boot {
+            return String::from("ROOF invalid");
+        }
+        return match ctx
+            .update_config(|c| {
+                if c.radio() != boot {
+                    return Err(super::config::ConfigError::CannotReapplyProfile);
+                }
+                c.set_radio(radio)
+            })
+            .await
+        {
+            Ok(()) => String::from("ROOF staged"),
+            Err(_) => String::from("ROOF invalid"),
+        };
+    }
+    if arg == "standby" && r.channel.get().is_some() {
+        r.standby_until.set(now.saturating_add(30000));
+    } else if arg == "active" {
+        r.standby_until.set(0);
+    } else if arg == "off" {
+        r.standby_until.set(0);
         r.guard(false);
         r.coordination.set(None);
         r.local.borrow_mut().clear();
@@ -278,6 +343,7 @@ pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str
         && let Ok(hash) = u8::from_str_radix(value, 16)
     {
         if r.channel.replace(Some(hash)) != Some(hash) {
+            r.standby_until.set(0);
             r.inbox.borrow_mut().clear();
             r.coordination.set(None);
             r.local.borrow_mut().clear();
@@ -368,6 +434,17 @@ mod tests {
         assert!(!valid(&d[..20], Some(42)));
         r.receive(&Packet::decode(&d).unwrap(), -92, 23);
         assert!(r.inbox.borrow().is_empty());
+        r.channel.set(Some(42));
+        r.standby_until.set(30000);
+        assert!(!r.standby(&p, 1));
+        let mut relayed = d.clone();
+        relayed[1] = 1;
+        relayed.insert(2, 9);
+        let relayed = Packet::decode(&relayed).unwrap();
+        assert!(r.standby(&relayed, 29999));
+        assert!(!r.standby(&relayed, 30000));
+        r.channel.set(Some(41));
+        assert!(!r.standby(&relayed, 1));
         r.channel.set(Some(42));
         for i in 0..9 {
             d[5] = i;

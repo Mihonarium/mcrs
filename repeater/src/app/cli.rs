@@ -137,7 +137,7 @@ impl Cli {
 
         if let Some(arg) = command.trim().strip_prefix("roof ") {
             return Some(CliResponse {
-                text: super::roof::command(context, arg),
+                text: super::roof::command(context, arg).await,
                 post_reply: None,
             });
         }

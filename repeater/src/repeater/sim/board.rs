@@ -435,7 +435,22 @@ fn rooftop_console_is_local_and_uses_normal_queue() {
         "roof send 1500be3621840546ae5d478cc7190a5b3709105e4088e9beee0b55bae2bc1a20d320917b05";
     let _ = block_on(handle_privileged_tcp_command("roof open be", &ctx));
     assert_eq!(local(frame), "ROOF invalid");
+    assert_eq!(local("roof standby"), "ROOF invalid");
     assert_eq!(local("roof open be"), "ROOF ok");
+    assert_eq!(local("roof standby"), "ROOF ok");
+    assert_eq!(local("roof active"), "ROOF ok");
+    assert_eq!(local("roof tune 12 14"), "ROOF invalid");
+    assert_eq!(local("roof tune 7 23"), "ROOF invalid");
+    let before = local("roof profile");
+    assert!(before.starts_with("ROOF profile "));
+    let change = if before.split_whitespace().nth(6) == Some("7") {
+        "roof tune 8 14"
+    } else {
+        "roof tune 7 14"
+    };
+    assert_eq!(local(change), "ROOF staged");
+    assert_ne!(before, local("roof profile"));
+    assert_eq!(local(change), "ROOF invalid");
     let _ = block_on(handle_privileged_tcp_command(frame, &ctx));
     assert_eq!(ctx.status().outbound_queue_len, 0);
     assert_eq!(local("roof access 5000"), "ROOF invalid");
@@ -458,4 +473,35 @@ fn rooftop_console_is_local_and_uses_normal_queue() {
     assert_eq!(local("roof off"), "ROOF ok");
     assert!(ctx.control.roof.access.get().is_none());
     assert_eq!(local(frame), "ROOF invalid");
+}
+
+/// Local stdin harness for the Python USB integration tests.
+#[test]
+#[ignore]
+fn serial_bridge() {
+    use crate::app::{AppContext, cli::Cli, config::AppConfig};
+    use embassy_futures::block_on;
+    use std::io::Write;
+    let id = std::env::var("MCRS_BRIDGE_ID")
+        .unwrap()
+        .parse::<u8>()
+        .unwrap();
+    let board = Board(Rc::new(Port::new(Rc::new(Cell::new(0)), 0, 7, 0)));
+    let mut cfg = AppConfig::generated_defaults([id; 32]);
+    let mut radio = cfg.radio();
+    radio.receive_frequency_hz = 910525000 + u32::from(id) * 250000;
+    radio.transmit_power_dbm = 22;
+    radio.spreading_factor = crate::app::config::SpreadingFactor::Sf7;
+    cfg.set_radio(radio).unwrap();
+    cfg.set_repeat_enabled(true);
+    let ctx = AppContext::new(board, cfg, Flash::default());
+    let mut cli = Cli::new();
+    for line in std::io::stdin().lines() {
+        for byte in line.unwrap().bytes().chain([b'\r']) {
+            if let Some(reply) = block_on(cli.accept_byte(byte, &ctx)) {
+                std::println!("{}", reply.text);
+                std::io::stdout().flush().unwrap();
+            }
+        }
+    }
 }
