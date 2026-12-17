@@ -25,6 +25,11 @@ exe=$(python3 -c 'import json,sys
 [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
 print(path)' < "$work/build.jsonl")
 cd "$root"
+if [[ ${1:-} == joint ]]; then
+    shift
+    python3 tools/coverage/joint.py "$exe" "$@"
+    exit 0
+fi
 if [[ ${1:-} == link-budget ]]; then
     shift
     python3 tools/coverage/link_budget.py "$exe" "$@"

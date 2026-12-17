@@ -278,6 +278,7 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     let board = Board(port.clone());
     let defaults = AppConfig::generated_defaults(board.identity_seed());
     let mut config = AppConfig::load_or_create(&mut flash, defaults);
+    config.set_radio(super::test_radio(config.radio())).unwrap();
     if let Some(mode) = port.mode {
         config.set_congestion(mode)
     }
@@ -447,6 +448,9 @@ fn rooftop_console_is_local_and_uses_normal_queue() {
     assert_eq!(local(timing), "ROOF invalid");
     assert_eq!(local("roof coord 37"), "ROOF ok");
     assert_eq!(local("roof local"), "ROOF empty");
+    assert_eq!(local("roof direct"), "ROOF empty");
+    assert_eq!(local("roof sample"), "ROOF empty");
+    assert!(local("roof meter").starts_with("ROOF meter 0 na "));
     assert_eq!(local("roof access 700 1250"), "ROOF ok");
     assert_eq!(local(timing), "ROOF queued");
     assert!(local("roof load").starts_with("ROOF load "));

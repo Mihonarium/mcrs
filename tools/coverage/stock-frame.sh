@@ -51,16 +51,17 @@ CPP
 cat >"$dir/main.cpp" <<'CPP'
 #include "Utils.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cassert>
 int main(int argc,char** argv){
-    if(argc==3){
+    if(argc==4){
         uint8_t key[32]={}, data[69]={}, plain[64]={}, hash;
         for(int i=0;i<16;i++) assert(sscanf(argv[1]+2*i,"%2hhx",key+i)==1);
         for(int i=0;i<69;i++) assert(sscanf(argv[2]+2*i,"%2hhx",data+i)==1);
         mesh::Utils::sha256(&hash,1,key,16);
         assert(data[0]==0x1a && data[1]==0 && data[2]==hash);
         assert(mesh::Utils::MACThenDecrypt(key,plain,data+3,66)==64);
-        assert(plain[0]==255 && plain[1]==255 && plain[2]==61 && plain[3]==0x31);
+        assert(plain[0]==255 && plain[1]==255 && plain[2]==61 && plain[3]==atoi(argv[3]));
         return 0;
     }
     uint8_t secret[32]={},frame[96]={0x15,0},plain[96]={0xd2,4},back[96]={};
@@ -81,5 +82,15 @@ echo "Stock group text vector matched"
 read -r key frame < <(python3 -c 'from tdma import Codec,Record,HELLO
 c=Codec(bytes(range(32)),bytes(range(16)))
 print(c.aes.hex(),c.pack(Record(HELLO,1,2,1,0,1,0,0,0,123,0)).hex())')
-"$dir/test" "$key" "$frame"
+"$dir/test" "$key" "$frame" 49
 echo "Stock codec decrypted coordination datagram"
+for kind in 81 82 83; do
+    read -r key frame < <(python3 -c 'from recovery import Recovery
+from tdma import Codec
+import random,sys
+c=Codec(bytes(range(32)),bytes(range(16)))
+r=Recovery(c,dict(id=1,seq=0,high={}),0,random.Random(1))
+print(c.aes.hex(),r.pack(int(sys.argv[1]),bytes(32)).hex())' "$kind")
+    "$dir/test" "$key" "$frame" "$kind"
+done
+echo "Stock codec decrypted all three recovery datagrams"

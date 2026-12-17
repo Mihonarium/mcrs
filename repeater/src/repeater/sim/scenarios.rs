@@ -267,7 +267,7 @@ fn report() {
         let mut rf = air::Air::new(
             seed,
             count,
-            crate::app::config::AppConfig::generated_defaults([7; 32]).radio(),
+            super::test_radio(crate::app::config::AppConfig::generated_defaults([7; 32]).radio()),
         );
         rf.noise = noise;
         rf.acquire = acquire.into();
@@ -303,6 +303,10 @@ fn report() {
     m.loss_per_mille = loss as u32;
     for n in &mut m.nodes {
         n.charge = CAPACITY * initial / 100
+    }
+    if env::var_os("MCRS_INTERACTIVE").is_some() {
+        drive(&mut m, seconds * 1000);
+        return;
     }
     #[derive(Default)]
     struct Events {
@@ -606,7 +610,7 @@ fn capture_mesh_reproduces_and_clears_inflight_state() {
         m.air = Some(air::Air::new(
             seed,
             6,
-            crate::app::config::AppConfig::generated_defaults([7; 32]).radio(),
+            super::test_radio(crate::app::config::AppConfig::generated_defaults([7; 32]).radio()),
         ));
         m.link(0, 5);
         m.text_bytes = 48;
@@ -726,4 +730,48 @@ fn guard_staggers_startup_adverts_without_changing_the_count() {
     assert!(m.stats.tx > 0 && m.stats.tx < 8);
     m.advance(50000);
     assert_eq!(m.stats.tx, 8);
+}
+
+// Host-only, closed loop. Let the scheduler advance to each observation
+// boundary before the Python application can react to arrivals.
+fn drive(m: &mut Mesh, end: u64) {
+    use std::io::{BufRead, Write};
+    m.interactive = true;
+    assert!(m.air.is_some() && env::var_os("STOCK").is_none());
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut words = line.split_whitespace();
+        let until: u64 = words.next().unwrap().parse().unwrap();
+        assert!(until > m.time.get() && until <= end);
+        for word in words {
+            let (node, item) = word.split_once('=').unwrap();
+            let i: usize = node.parse().unwrap();
+            if let Some(power) = item.strip_prefix('p') {
+                let delta: i16 = power.parse().unwrap();
+                assert!((-8..=0).contains(&delta));
+                m.air.as_mut().unwrap().power_delta[i] = delta;
+                continue;
+            }
+            assert!(item.is_ascii() && (42..=138).contains(&item.len()) && item.len() % 2 == 0);
+            let bytes: Vec<_> = (0..item.len())
+                .step_by(2)
+                .map(|k| u8::from_str_radix(&item[k..k + 2], 16).unwrap())
+                .collect();
+            assert!(
+                matches!(bytes[0], 0x15 | 0x16 | 0x19 | 0x1a)
+                    && bytes[1] == 0
+                    && Packet::decode(&bytes).is_ok()
+            );
+            let p = &m.nodes[i].port;
+            p.outbound.borrow_mut().push_back(bytes);
+            p.due.set(m.time.get());
+        }
+        m.advance(until);
+        println!("STEP {until} {} {}", m.stats.tx, m.stats.errors);
+        std::io::stdout().flush().unwrap();
+        if until == end {
+            return;
+        }
+    }
+    panic!("incomplete simulation");
 }

@@ -15,6 +15,7 @@ from pathlib import Path
 import serial
 
 from pacing import boot_id
+from recovery import Recovery, phrase
 from roof import channel, check_size, command, seal, size_options, unseal
 from tdma import SLOT, Codec, Node
 
@@ -88,6 +89,16 @@ def run(port, opt, node, lines):
                     continue
             elif not node.remember(data, now):
                 continue
+            elif isinstance(node, Recovery):
+                node.last_data = now
+            if isinstance(node, Recovery):
+                for extra in node.recover_pending(now):
+                    print(
+                        json.dumps(
+                            {"message": unseal(node.codec.text, extra), "repair": True}
+                        ),
+                        flush=True,
+                    )
             print(
                 json.dumps(
                     {
@@ -128,9 +139,28 @@ def run(port, opt, node, lines):
             line = lines.get_nowait()
         except queue.Empty:
             line = ""
+        try:
+            line = phrase(line)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            continue
         if line == "/quit":
             return
-        if line == "/status":
+        if line == "/status" and isinstance(node, Recovery):
+            node.prune(now)
+            print(
+                json.dumps(
+                    {
+                        "mode": opt.recovery,
+                        "cache": len(node.cache),
+                        "missing": len(node.wanted),
+                        "routes": len(node.routes),
+                        "stats": node.stats,
+                    }
+                ),
+                flush=True,
+            )
+        elif line == "/status":
             print(
                 json.dumps(
                     dict(
@@ -158,7 +188,10 @@ def run(port, opt, node, lines):
             else:
                 pending = (msg, None, None)
         elif line:
-            print("Use /send TEXT, /urgent TEXT, /status or /quit", file=sys.stderr)
+            print(
+                "Use /send TEXT, /urgent TEXT, /code WORD, /status or /quit",
+                file=sys.stderr,
+            )
         now = ms()
         if pending:
             msg, plan, due = pending
@@ -173,13 +206,20 @@ def run(port, opt, node, lines):
             )
             if submit(port, frame):
                 node.remember(frame[2:], ms(), True)
+                if isinstance(node, Recovery):
+                    node.last_data = ms()
                 print("queued", flush=True)
             if urgent:
                 urgent = None
             else:
                 pending = None
         else:
-            frame = node.tick(now)
+            frame = (
+                None
+                if getattr(opt, "recovery", None) == "idle"
+                and now - getattr(node, "last_data", 0) < 9000
+                else node.tick(now)
+            )
             if frame:
                 if frame[0] == 0x1A:
                     save(opt.state, node.state)
@@ -195,7 +235,14 @@ def main():
     parser.add_argument("--name", required=True)
     size_options(parser)
     parser.add_argument("--echo-guard", action="store_true")
+    parser.add_argument(
+        "--recovery",
+        choices=("requests", "idle", "parity"),
+        help="Experimental asynchronous recovery instead of TDMA",
+    )
     opt = parser.parse_args()
+    if opt.recovery and opt.schedule:
+        parser.error("Recovery uses asynchronous sending and cannot export turns")
     paths = [
         opt.key,
         opt.coord_key,
@@ -232,7 +279,16 @@ def main():
                 {"id": secrets.randbelow(2**32 - 1) + 1, "seq": 0, "high": {}},
             )
         state = json.loads(opt.state.read_text())
-        node = Node(codec, state, ms(), secrets.SystemRandom())
+        if opt.recovery:
+            node = Recovery(
+                codec,
+                state,
+                ms(),
+                secrets.SystemRandom(),
+                parity=opt.recovery == "parity",
+            )
+        else:
+            node = Node(codec, state, ms(), secrets.SystemRandom())
         threading.Thread(target=read, daemon=True).start()
         with serial.Serial(
             opt.device, 115200, timeout=0.25, write_timeout=2, exclusive=True

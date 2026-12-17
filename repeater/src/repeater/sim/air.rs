@@ -3,6 +3,7 @@ use super::*;
 use crate::app::config::RadioConfig;
 
 pub(super) struct Air {
+    pub power_delta: Vec<i16>,
     pub means: BTreeMap<(usize, usize), f64>,
     pub noise: i16,
     pub acquire: f64,
@@ -77,6 +78,7 @@ impl Air {
         let symbol = ((1_u64 << sf) * 1_000_000).div_ceil(bw);
         let preamble = symbol * (4 * u64::from(RadioConfig::PREAMBLE_LENGTH) + 17) / 4;
         Self {
+            power_delta: vec![0; n],
             means: BTreeMap::new(),
             noise: -115,
             acquire: 6.,
@@ -164,7 +166,7 @@ impl Air {
                             ^ (now / 30000).wrapping_mul(0xd1342543de82ef95),
                     )
             };
-            let dbm = mean + slow + self.fade * normal(key);
+            let dbm = mean + f64::from(self.power_delta[from]) + slow + self.fade * normal(key);
             let failure = if dbm < f64::from(self.noise) + self.min_snr {
                 Some(Failure::Weak)
             } else if (self.oscillator(from) - self.oscillator(to)).abs() > self.max_ppm {

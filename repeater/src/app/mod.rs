@@ -1268,7 +1268,10 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                 &context.received_direct,
                 &context.received_flood,
             );
-            context.control.roof.receive(&protocol_packet);
+            context
+                .control
+                .roof
+                .receive(&protocol_packet, event.rssi, event.snr_quarters);
             let region = context.packet_region_label(&protocol_packet).await;
             protocol_log::log_packet(&protocol_packet, region.as_deref());
             let node_hash = context.node_hash().await;

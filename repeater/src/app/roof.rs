@@ -7,12 +7,18 @@ use core::{
 };
 use mcrs_protocol::{Payload, RouteType};
 
+struct Sample {
+    data: Vec<u8>,
+    rssi: i16,
+    snr: i16,
+    hops: usize,
+}
 #[derive(Default)]
 pub(crate) struct Roof {
     channel: Cell<Option<u8>>,
-    inbox: RefCell<VecDeque<Vec<u8>>>,
+    inbox: RefCell<VecDeque<Sample>>,
     coordination: Cell<Option<u8>>,
-    local: RefCell<VecDeque<Vec<u8>>>,
+    local: RefCell<VecDeque<Sample>>,
     dropped: Cell<u32>,
     pub access: Cell<Option<Window>>,
     postponed: Cell<u32>,
@@ -107,7 +113,7 @@ impl Roof {
         }
         ms
     }
-    pub(super) fn receive(&self, p: &Packet) {
+    pub(super) fn receive(&self, p: &Packet, rssi: i16, snr: i16) {
         let Some(channel) = self.channel.get() else {
             return;
         };
@@ -129,14 +135,21 @@ impl Roof {
             }
             if let Ok(data) = p.encode() {
                 let mut q = self.local.borrow_mut();
-                if q.contains(&data) {
+                if q.iter().any(|sample| sample.data == data) {
                     return;
                 }
                 if q.len() >= 8 {
                     q.pop_front();
                     self.dropped.set(self.dropped.get().saturating_add(1));
                 }
-                q.push_back(data);
+                q.push_back(Sample {
+                    data,
+                    rssi,
+                    snr,
+                    hops: p
+                        .normal_path()
+                        .map_or(usize::MAX, |path| path.hop_count()),
+                });
             }
             return;
         }
@@ -154,14 +167,21 @@ impl Roof {
         data.extend_from_slice(&g.mac);
         data.extend_from_slice(&g.ciphertext);
         let mut q = self.inbox.borrow_mut();
-        if q.contains(&data) {
+        if q.iter().any(|sample| sample.data == data) {
             return;
         }
         if q.len() >= 8 {
             q.pop_front();
             self.dropped.set(self.dropped.get().saturating_add(1));
         }
-        q.push_back(data);
+        q.push_back(Sample {
+            data,
+            rssi,
+            snr,
+            hops: p
+                .normal_path()
+                .map_or(usize::MAX, |path| path.hop_count()),
+        });
     }
 }
 fn decode(s: &str) -> Option<Vec<u8>> {
@@ -216,19 +236,40 @@ pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str
                 .get()
                 .is_some_and(|w| now.saturating_sub(w.start) < w.lifetime)
         );
+    } else if arg == "meter" {
+        let s = ctx.status();
+        let noise = s
+            .noise_floor_dbm
+            .map_or_else(|| String::from("na"), |v| format!("{v}"));
+        return format!(
+            "ROOF meter {} {} {} {} {}",
+            s.uptime_millis,
+            noise,
+            s.tx_airtime_ms,
+            s.rx_airtime_ms,
+            r.dropped.get()
+        );
     } else if arg == "load" {
         let s = ctx.status();
         return format!(
             "ROOF load {} {} {} {}",
             s.uptime_millis, s.tx_airtime_ms, s.rx_airtime_ms, s.outbound_queue_len
         );
-    } else if arg == "poll" || arg == "local" {
-        let q = if arg == "local" { &r.local } else { &r.inbox };
+    } else if matches!(arg, "poll" | "local" | "sample" | "direct") {
+        let q = if matches!(arg, "local" | "direct") {
+            &r.local
+        } else {
+            &r.inbox
+        };
         let Some(frame) = q.borrow_mut().pop_front() else {
             return "ROOF empty".into();
         };
-        let mut line = String::from("ROOF rx ");
-        for byte in frame {
+        let mut line = if matches!(arg, "sample" | "direct") {
+            format!("ROOF sample {} {} {} ", frame.rssi, frame.snr, frame.hops)
+        } else {
+            String::from("ROOF rx ")
+        };
+        for byte in frame.data {
             let _ = write!(line, "{byte:02x}");
         }
         return line;
@@ -281,8 +322,11 @@ mod tests {
         assert!(!valid_local(&d, &r));
         r.coordination.set(Some(8));
         assert!(valid_local(&d, &r));
-        r.receive(&Packet::decode(&d).unwrap());
+        r.receive(&Packet::decode(&d).unwrap(), -92, 23);
         assert_eq!(r.local.borrow().len(), 1);
+        let q = r.local.borrow();
+        assert_eq!((q[0].rssi, q[0].snr, q[0].hops), (-92, 23, 0));
+        drop(q);
         d[0] = 0x19;
         assert!(!valid_local(&d, &r));
         d[0] = 0x16;
@@ -322,14 +366,14 @@ mod tests {
         assert!(!valid(&d, None));
         assert!(valid(&d, Some(42)));
         assert!(!valid(&d[..20], Some(42)));
-        r.receive(&Packet::decode(&d).unwrap());
+        r.receive(&Packet::decode(&d).unwrap(), -92, 23);
         assert!(r.inbox.borrow().is_empty());
         r.channel.set(Some(42));
         for i in 0..9 {
             d[5] = i;
             let p = Packet::decode(&d).unwrap();
-            r.receive(&p);
-            r.receive(&p);
+            r.receive(&p, -91, -7);
+            r.receive(&p, -91, -7);
         }
         assert_eq!(r.inbox.borrow().len(), 8);
         assert_eq!(r.dropped.get(), 1);

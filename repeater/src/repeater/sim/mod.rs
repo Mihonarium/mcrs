@@ -110,6 +110,7 @@ struct Stats {
 }
 
 struct Mesh {
+    interactive: bool,
     time: Rc<Cell<u64>>,
     nodes: Vec<Node>,
     flights: Vec<Flight>,
@@ -210,6 +211,7 @@ impl Mesh {
             nodes.push(n);
         }
         let mut mesh = Self {
+            interactive: false,
             time,
             nodes,
             flights: Vec::new(),
@@ -343,6 +345,19 @@ impl Mesh {
                     self.stats.lost += 1;
                     continue;
                 }
+                if self.interactive {
+                    let data = &f.frame.data;
+                    let start = 2 + usize::from(data[1] & 63) * (1 + usize::from(data[1] >> 6));
+                    let body = data[start..]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    std::println!(
+                        "RX {now} {i} {rssi} {snr} {} {:02x}00{body}",
+                        f.frame.from,
+                        data[0]
+                    );
+                }
                 let p = &self.nodes[i].port;
                 p.due.set(now);
                 // Local driver faults occur after RF loss. Never send broken
@@ -409,6 +424,15 @@ impl Mesh {
         }
         for frame in frames {
             self.stats.tx += 1;
+            if self.interactive {
+                std::println!(
+                    "TX {} {} {} {}",
+                    self.time.get(),
+                    frame.from,
+                    frame.end - self.time.get(),
+                    self.air.as_ref().unwrap().power_delta[frame.from]
+                );
+            }
             if self.trace
                 && let Some(id) = probe_id(&frame.data)
             {
@@ -559,4 +583,12 @@ impl Mesh {
             );
         }
     }
+}
+
+fn test_radio(mut cfg: crate::app::config::RadioConfig) -> crate::app::config::RadioConfig {
+    if let Ok(sf) = std::env::var("MCRS_TEST_SF") {
+        cfg.spreading_factor =
+            crate::app::config::SpreadingFactor::from_factor(sf.parse().unwrap()).unwrap();
+    }
+    cfg
 }
