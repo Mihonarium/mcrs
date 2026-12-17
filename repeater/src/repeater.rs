@@ -121,7 +121,7 @@ where
             ui::run(display, button, led, context),
             cli::serve_console(console, context),
             app::handler_loop(context, &health),
-            periodic::run(context, sensors),
+            join(periodic::run(context, sensors), context.watch_radio_trial()),
             radio_task(radio, context, &health),
         );
         let all_tasks = join3(repeater_tasks, board_task, health.monitor(&mut feed));

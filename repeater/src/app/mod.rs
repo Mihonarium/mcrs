@@ -120,6 +120,7 @@ type AppMutex<T> = Mutex<CriticalSectionRawMutex, T>;
 pub struct AppContext<P, S> {
     pub platform: P,
     config: AppMutex<config::AppConfig>,
+    boot_radio: config::RadioConfig,
     storage: AppMutex<S>,
     memory: crate::memory::MemoryProfile,
     neighbours: AppMutex<neighbours::NeighbourTable>,
@@ -165,6 +166,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
 
         Self {
             platform,
+            boot_radio: config.radio(),
             config: Mutex::new(config),
             storage: Mutex::new(storage),
             memory,
@@ -248,6 +250,9 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         F: FnOnce(&mut config::AppConfig) -> Result<(), config::ConfigError>,
     {
         let mut config = self.config.lock().await;
+        if config.trial != config::RadioTrial::Idle {
+            return Err(ConfigUpdateError::TrialInProgress);
+        }
         let previous_acl = config.acl().clone();
         let previous_password = String::from(config.remote_cli_password());
         let previous_intervals = periodic::intervals(&config);
@@ -276,9 +281,13 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         Ok(config.save(&mut *storage)?)
     }
 
-    pub async fn reset_config(&self) -> Result<(), crate::platform::storage::Error> {
+    pub async fn reset_config(&self) -> Result<(), ConfigUpdateError> {
+        let config = self.config.lock().await;
+        if config.trial != config::RadioTrial::Idle {
+            return Err(ConfigUpdateError::TrialInProgress);
+        }
         let mut storage = self.storage.lock().await;
-        config::AppConfig::save_unprovisioned(&mut *storage)
+        Ok(config::AppConfig::save_unprovisioned(&mut *storage)?)
     }
 
     pub async fn observe_neighbour_packet(
@@ -738,6 +747,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
 
 #[derive(Debug)]
 pub enum ConfigUpdateError {
+    TrialInProgress,
     Invalid(config::ConfigError),
     Storage(crate::platform::storage::Error),
 }
@@ -745,6 +755,7 @@ pub enum ConfigUpdateError {
 impl fmt::Display for ConfigUpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigUpdateError::TrialInProgress => f.write_str("Radio trial in progress"),
             ConfigUpdateError::Invalid(error) => write!(f, "{}", error),
             ConfigUpdateError::Storage(error) => write!(f, "Storage write failed: {:?}", error),
         }

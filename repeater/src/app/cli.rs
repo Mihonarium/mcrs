@@ -862,6 +862,15 @@ async fn handle_command<P: Platform, S: Storage>(
         return Some(command_response(request, output));
     }
 
+    if command == "radio confirm"
+        || command == "radio cancel"
+        || command == "radio trial"
+        || command.starts_with("radio try ")
+    {
+        let output = context.radio_trial_command(command).await;
+        return Some(command_response(request, output));
+    }
+
     let mut post_reply = None;
     let output = match command {
         "" => return None,
@@ -2057,7 +2066,7 @@ fn handle_time_set_command<P: Platform, S: Storage>(
     }
 }
 
-fn parse_radio_config(input: &str, mut current: RadioConfig) -> Option<RadioConfig> {
+pub(super) fn parse_radio_config(input: &str, mut current: RadioConfig) -> Option<RadioConfig> {
     let mut parts = input.split(|byte: char| byte.is_ascii_whitespace() || byte == ',');
     let frequency = parts.next().filter(|part| !part.is_empty())?;
     let bandwidth = parts.next().filter(|part| !part.is_empty())?;
@@ -2541,6 +2550,10 @@ mod tests {
             "set mqtt.1.host broker.example.org",
             "unset mqtt.1",
             "get password",
+            "radio try 300 869.525,62.5,8,6",
+            "radio confirm",
+            "radio cancel",
+            "radio trial",
             "set freq 869.618",
             "unset freq",
             "reapply profile",

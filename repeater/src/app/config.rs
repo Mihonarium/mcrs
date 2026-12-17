@@ -13,6 +13,9 @@ fn clamp_advert_interval(minutes: u32) -> u32 {
     }
 }
 
+mod trial;
+pub(super) use trial::RadioTrial;
+
 const APP_CONFIG_KEY: &str = "app.conf";
 const APP_CONFIG_TEXT_VERSION: u8 = 1;
 const APP_CONFIG_MAX_LEN: usize = 4096;
@@ -35,6 +38,7 @@ const MAX_MQTT_VALUE_LEN: usize = 255;
 pub const MQTT_SERVER_COUNT: usize = 3;
 
 pub struct AppConfig {
+    pub(super) trial: RadioTrial,
     identity: Identity,
     private_key: PrivateKey,
     identity_label: &'static str,
@@ -287,10 +291,21 @@ impl AppConfig {
         let default_identity_label = defaults.identity_label;
         let default_stored = StoredAppConfig::from_app_config(&defaults);
 
+        let mut trial = RadioTrial::Idle;
         let (stored, identity_label) = match load_config_file(storage, &default_stored) {
-            Some((stored, needs_rewrite)) => {
+            Some((mut stored, needs_rewrite, candidate)) => {
+                // Consume the one-shot marker BEFORE applying anything in RAM.
+                // Even a reset inside radio.start() boots the original settings.
                 if needs_rewrite {
-                    let _ = write_config_file(storage, &stored);
+                    let consumed = write_config_file(storage, &stored).is_ok();
+                    if let Some((seconds, radio)) = candidate {
+                        if consumed {
+                            stored.radio = radio;
+                            trial = RadioTrial::Active(seconds);
+                        } else {
+                            trial = RadioTrial::Staged;
+                        }
+                    }
                 }
                 (stored, "storage")
             }
@@ -300,11 +315,14 @@ impl AppConfig {
             }
         };
 
-        Self::from_stored(stored, identity_label)
+        let mut config = Self::from_stored(stored, identity_label);
+        config.trial = trial;
+        config
     }
 
     fn from_stored(stored: StoredAppConfig, identity_label: &'static str) -> Self {
         Self {
+            trial: RadioTrial::Idle,
             identity: Identity::from_private_key(stored.private_key),
             private_key: stored.private_key,
             identity_label,
@@ -1102,7 +1120,7 @@ impl StoredAppConfig {
 fn load_config_file<S>(
     storage: &mut S,
     defaults: &StoredAppConfig,
-) -> Option<(StoredAppConfig, bool)>
+) -> Option<(StoredAppConfig, bool, Option<(u32, RadioConfig)>)>
 where
     S: crate::platform::Storage,
 {
@@ -1112,7 +1130,13 @@ where
 
     let config = decode_config_text(data, defaults)?;
     let encoded = encode_config_text(&config);
-    Some((config, data != encoded.as_slice()))
+    let candidate = core::str::from_utf8(data)
+        .ok()?
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(trial::MARKER))
+        .and_then(|params| trial::parse(params, config.radio));
+    Some((config, data != encoded.as_slice(), candidate))
 }
 
 fn write_config_file<S>(

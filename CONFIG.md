@@ -36,6 +36,36 @@ The bandwidth must be one of the LoRa bandwidths: 7.8, 10.4, 15.6, 20.8, 31.25, 
 
 Changes to the radio settings do not take effect until after a reboot.
 
+### Trying new radio settings with automatic rollback
+
+For a remote repeater, start with a working link and no unapplied radio changes.
+Use the privileged CLI to stage a **one-boot** trial instead of using `set radio`.
+The example below uses a five-minute window and example radio parameters.
+Choose the settings for your local mesh.
+
+```text
+radio try 300 869.525,62.5,8,6
+reboot
+```
+
+Retune your companion, reconnect, log in again and check two-way communication.
+To keep the settings, send `radio confirm` **before** the timer expires.
+Otherwise the repeater reboots with its original settings. Retune your companion
+back to the original settings to reconnect.
+
+- `radio try <seconds> <MHz,kHz,SF,CR>` accepts 60–3600 seconds. The timer starts
+  on the next repeater boot and uses elapsed time, independent of clock updates.
+- `radio trial` shows whether the trial is staged or active and its remaining time.
+- `radio cancel` removes a staged trial before reboot. During an active trial,
+  use `reboot` to restore the original settings immediately.
+- Configuration edits and erasure are blocked while a trial is staged or active.
+  Existing `set radio` behavior outside a trial is unchanged.
+- A staged trial is stored as a comment in the atomic configuration file. The
+  repeater must remove that comment successfully before using the new settings.
+  If removal fails it runs the original settings and the trial remains staged.
+  Once active, **any** reset or loss of power before confirmation restores the
+  original settings. A failed confirmation write leaves the timer running.
+
 ## Repeater tier
 
 `tier` ranges from 0 (default) to 10. Higher tiers give repeaters with better
