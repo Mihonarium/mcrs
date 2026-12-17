@@ -50,6 +50,18 @@ Changes apply immediately to newly queued packets; `unset tier` restores the ima
 default. Tiers 0, 2, 5 and 10 roughly match MeshCore `txdelay` windows of 0.6, 0.5,
 0.35 and 0.1 respectively. Direct traffic is unaffected.
 
+## Staggering redundant routes
+
+Use `set flood.defer 1` only on selected secondary repeaters where two relays
+cannot hear each other but reach the same receiver. Check with `get flood.defer`
+and disable with `set flood.defer 0`. The delay is added to the existing tier
+and jitter for new flood forwards. Direct packets are unaffected. This is
+a timing adjustment, with no change to the transmitted packet format.
+
+Delays accumulate along a route. Applying the setting on both routes can
+preserve the collision and add latency. Test with realistic traffic and with
+the preferred relay off. Heavy traffic can get worse. See [the simulator](SIMULATION.md#timing-experiments).
+
 ## Device identity
 
 Each device generates a private key automatically on the first boot and it is stored in the config. This is used to generate the repeater's public key identity. Most of the time this is sufficient to be left as-is, however if you want to reuse the private key from a different firmware or repeater, you can override it manually:
@@ -134,6 +146,7 @@ Telnet has the same privilege level as the serial console and requires no additi
 
 | Command | Default | Accepted values | What it does |
 | --- | --- | --- | --- |
+| `set flood.defer <state>` | `0` | `0`, `1` | Adds two packet airtimes to this relay’s flood forwarding delay. See [route timing](#staggering-redundant-routes). |
 | `set flood.max.unscoped <hops>` | `5` | Integer `0`–`63` | Maximum hops for messages being flooded without a region. |
 | `set flood.max.advert <hops>` | `3` | Integer `0`–`63` | Maximum hops for flooded node advertisements. |
 | `set path.hash.mode <mode>` | `2` | `0` = 1 byte, `1` = 2 bytes, `2` = 3 bytes | Size of node identifiers in this repeater’s advert paths. Larger identifiers reduce collisions but use more space. |

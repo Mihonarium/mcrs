@@ -1528,12 +1528,15 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
     let delay_ms = if packet.route_type.is_flood() {
         context
             .with_config(|config| {
-                flood_forwarding_delay_ms(
-                    signature,
-                    node_hash,
-                    config.radio().packet_airtime_ms(encoded_len),
-                    config.tier(),
-                )
+                let airtime = config.radio().packet_airtime_ms(encoded_len);
+                let delay = flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
+                // Separate a designated secondary route from a hidden primary relay.
+                // Keep the existing jitter and carrier check on both routes.
+                if config.flood_defer() {
+                    delay.saturating_add(airtime.saturating_mul(2))
+                } else {
+                    delay
+                }
             })
             .await
     } else {

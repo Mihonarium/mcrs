@@ -113,6 +113,18 @@ def main():
         ("target", "probe destination ID"),
     ]:
         p.add_argument("--" + name, type=int, help=help_text)
+    p.add_argument(
+        "--defer", nargs="+", type=int, default=[], help="IDs of secondary flood relays"
+    )
+    p.add_argument(
+        "--trace", action="store_true", help="include probe transmission times in JSON"
+    )
+    p.add_argument(
+        "--relays",
+        nargs="+",
+        type=int,
+        help="only these IDs repeat traffic (default all)",
+    )
     a = vars(p.parse_args())
     preset = a.pop("scenario")
     edges = a.pop("edges")
@@ -166,7 +178,18 @@ def main():
         p.error("limit the run to 100000 resets")
     if ((opts["seconds"] - 1) // opts["interval"] + 1) * opts["burst"] > 500_000:
         p.error("limit the run to 500000 probes")
+    if any(i < 0 or i >= n for i in opts["defer"]):
+        p.error("deferred relay IDs must be in range")
     env = os.environ.copy()
+    env.pop("MCRS_RELAYS", None)
+    if opts["relays"] is not None:
+        if any(i < 0 or i >= n for i in opts["relays"]):
+            p.error("relay IDs must be in range")
+        if not set(opts["defer"]).issubset(opts["relays"]):
+            p.error("only relays can defer")
+        env["MCRS_RELAYS"] = " ".join(map(str, opts["relays"]))
+    env["MCRS_DEFER"] = " ".join(map(str, opts["defer"]))
+    env["MCRS_TRACE"] = str(int(opts["trace"]))
     env["MCRS_SIM"] = " ".join(
         str(int(opts[k]))
         for k in [
@@ -219,6 +242,13 @@ def main():
         return proc.returncode
     (line,) = [l for l in proc.stdout.splitlines() if l.startswith("MCRS_REPORT ")]
     report = json.loads(line.removeprefix("MCRS_REPORT "))
+    if opts["trace"]:
+        report["trace"] = [
+            {"probe": seq, "sender": sender, "start_ms": start, "end_ms": end}
+            for row in proc.stdout.splitlines()
+            if row.startswith("MCRS_TX ")
+            for seq, sender, start, end in [map(int, row.split()[1:])]
+        ]
     report.update(scenario=preset, settings=opts)
     print(json.dumps(report, indent=2))
     return 0

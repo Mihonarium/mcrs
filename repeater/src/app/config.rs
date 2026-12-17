@@ -59,6 +59,7 @@ pub struct AppConfig {
     lowvoltage: LowVoltageConfig,
     loop_detection: LoopDetection,
     multi_acks: bool,
+    flood_defer: bool,
     path_hash_mode: u8,
     tier: u8,
     duty_cycle_percent: u8,
@@ -329,6 +330,7 @@ impl AppConfig {
             lowvoltage: stored.lowvoltage,
             loop_detection: stored.loop_detection,
             multi_acks: stored.multi_acks,
+            flood_defer: stored.flood_defer,
             path_hash_mode: stored.path_hash_mode,
             tier: stored.tier,
             duty_cycle_percent: stored.duty_cycle_percent,
@@ -577,6 +579,7 @@ impl AppConfig {
             }
             "loop.detect" => self.loop_detection = defaults.loop_detection,
             "multi.acks" => self.multi_acks = defaults.multi_acks,
+            "flood.defer" => self.flood_defer = defaults.flood_defer,
             "path.hash.mode" => self.path_hash_mode = defaults.path_hash_mode,
             "tier" => self.tier = defaults.tier,
             _ => return Err(ConfigError::UnknownSetting),
@@ -694,6 +697,14 @@ impl AppConfig {
 
     pub fn set_multi_acks(&mut self, enabled: bool) {
         self.multi_acks = enabled;
+    }
+
+    pub fn flood_defer(&self) -> bool {
+        self.flood_defer
+    }
+
+    pub fn set_flood_defer(&mut self, enabled: bool) {
+        self.flood_defer = enabled;
     }
 
     pub fn loop_detection(&self) -> LoopDetection {
@@ -989,6 +1000,7 @@ struct StoredAppConfig {
     lowvoltage: LowVoltageConfig,
     loop_detection: LoopDetection,
     multi_acks: bool,
+    flood_defer: bool,
     path_hash_mode: u8,
     duty_cycle_percent: u8,
     #[cfg(feature = "mqtt")]
@@ -1048,6 +1060,7 @@ impl StoredAppConfig {
             },
             loop_detection: LoopDetection::default(),
             multi_acks: false,
+            flood_defer: false,
             path_hash_mode: 0,
             duty_cycle_percent: 0,
             #[cfg(feature = "mqtt")]
@@ -1091,6 +1104,7 @@ impl StoredAppConfig {
             lowvoltage: config.lowvoltage,
             loop_detection: config.loop_detection,
             multi_acks: config.multi_acks,
+            flood_defer: config.flood_defer,
             path_hash_mode: config.path_hash_mode,
             duty_cycle_percent: config.duty_cycle_percent,
             #[cfg(feature = "mqtt")]
@@ -1287,6 +1301,13 @@ fn decode_config_layer(
             }
             "multi.acks" => {
                 config.multi_acks = match value.as_str() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
+            }
+            "flood.defer" => {
+                config.flood_defer = match value.as_str() {
                     "0" => false,
                     "1" => true,
                     _ => return None,
@@ -1574,6 +1595,9 @@ fn encode_config_delta(config: &StoredAppConfig, defaults: &StoredAppConfig) -> 
     if config.multi_acks != defaults.multi_acks {
         let _ = writeln!(&mut out, "multi.acks={}", u8::from(config.multi_acks));
     }
+    if config.flood_defer != defaults.flood_defer {
+        let _ = writeln!(&mut out, "flood.defer={}", u8::from(config.flood_defer));
+    }
     if config.loop_detection != defaults.loop_detection {
         let _ = writeln!(&mut out, "loop.detect={}", config.loop_detection.as_str());
     }
@@ -1732,6 +1756,7 @@ fn encode_full_config_text_redacted(config: &StoredAppConfig, redact_secrets: bo
     let _ = writeln!(&mut out, "path.hash.mode={}", config.path_hash_mode);
     let _ = writeln!(&mut out, "tier={}", config.tier);
     let _ = writeln!(&mut out, "multi.acks={}", u8::from(config.multi_acks));
+    let _ = writeln!(&mut out, "flood.defer={}", u8::from(config.flood_defer));
     let _ = writeln!(&mut out, "loop.detect={}", config.loop_detection.as_str());
     #[cfg(feature = "mqtt")]
     for (index, mqtt) in config.mqtt.iter().enumerate() {
@@ -2427,6 +2452,7 @@ mod tests {
             "node.name=Changed\nowner.info=Changed\nntp=time.example.org\nwifi.ssid=Changed\nwifi.pass=ChangedPassword\nwifi.telnet=true\nrepeat=off\nregion.default=away\nregion.away=true\nregion.*=true\nacl.0202020202020202020202020202020202020202020202020202020202020202=deny\n",
         );
         updated.multi_acks = !original.multi_acks;
+        updated.flood_defer = !original.flood_defer;
         updated.flood_max_unscoped_hops = original.flood_max_unscoped_hops + 1;
         #[cfg(feature = "mqtt")]
         {
@@ -2993,6 +3019,40 @@ mod tests {
             assert!(
                 decode_config_text(
                     alloc::format!("version=1\nmulti.acks={}\n", invalid).as_bytes(),
+                    &defaults()
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn flood_defer_defaults_persist_and_reset() {
+        let mut config = AppConfig::generated_defaults([7; 32]);
+        assert!(!config.flood_defer());
+        assert!(
+            !decode_config_text(b"version=1\n", &defaults())
+                .unwrap()
+                .flood_defer
+        );
+        config.set_flood_defer(true);
+        let stored = StoredAppConfig::from_app_config(&config);
+        let encoded = encode_config_text(&stored);
+        let decoded = decode_config_text(&encoded, &defaults()).unwrap();
+        assert!(AppConfig::from_stored(decoded, "storage").flood_defer());
+        config.unset("flood.defer").unwrap();
+        assert!(!config.flood_defer());
+        assert!(
+            core::str::from_utf8(&encode_config_text(&StoredAppConfig::from_app_config(
+                &config
+            )))
+            .unwrap()
+            .contains("flood.defer=0\n")
+        );
+        for invalid in ["2", "-1", "on", "true"] {
+            assert!(
+                decode_config_text(
+                    alloc::format!("version=1\nflood.defer={}\n", invalid).as_bytes(),
                     &defaults()
                 )
                 .is_none()

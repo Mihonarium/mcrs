@@ -32,6 +32,8 @@ impl Storage for Flash {
 }
 
 pub(super) struct Port {
+    pub defer: bool,
+    pub relay: bool,
     pub now: Rc<Cell<u64>>,
     pub due: Cell<u64>,
     pub first_probe: RefCell<Option<Vec<u8>>>,
@@ -69,6 +71,8 @@ impl Port {
             queued: Cell::default(),
             voltage: Cell::new(4100),
             started: Cell::default(),
+            defer: false,
+            relay: true,
             rng: Cell::new(seed),
             offset: Cell::new(1_700_000_000),
             ppm,
@@ -233,7 +237,9 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     use crate::app::{self, AppContext, config::AppConfig};
     let board = Board(port.clone());
     let defaults = AppConfig::generated_defaults(board.identity_seed());
-    let config = AppConfig::load_or_create(&mut flash, defaults);
+    let mut config = AppConfig::load_or_create(&mut flash, defaults);
+    config.set_flood_defer(port.defer);
+    config.set_repeat_enabled(port.relay);
     let mut radio = Modem(port.clone(), config.radio());
     let ctx = AppContext::new(board, config, flash);
     let health = Health::default();

@@ -207,7 +207,25 @@ fn report() {
         duplicate,
     ]: [u64; 18] = args.try_into().unwrap();
     let count = count as usize;
-    let mut m = Mesh::new(count, width as usize, seed, ppm as i64);
+    let deferred: Vec<usize> = env::var("MCRS_DEFER")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let relays = env::var("MCRS_RELAYS").ok().map(|ids| {
+        ids.split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect::<Vec<usize>>()
+    });
+    let mut m = Mesh::with_roles(
+        count,
+        width as usize,
+        seed,
+        ppm as i64,
+        &deferred,
+        relays.as_deref(),
+    );
+    m.trace = env::var("MCRS_TRACE").as_deref() == Ok("1");
     if let Some(path) = env::var_os("MCRS_EDGES") {
         topology(&mut m, &std::fs::read_to_string(path).unwrap())
     }
@@ -374,4 +392,34 @@ fn malformed_and_replayed_input_are_counted_separately_from_delivery() {
     assert_eq!(stats.delivered, 1);
     assert_eq!(stats.broken, 1);
     assert!(stats.copies >= 2 && stats.duplicates > 0);
+}
+
+#[test]
+fn equal_paths_need_asymmetric_delays() {
+    fn crossing(defer: &[usize], outage: bool) -> u64 {
+        let mut mesh = Mesh::with_roles(6, 6, 42, 0, defer, None);
+        mesh.link(5, 0);
+        mesh.text_bytes = 48;
+        if outage {
+            mesh.nodes[1].charge = IDLE_MW;
+            mesh.advance(2);
+        }
+        mesh.send(0, 3, 1);
+        mesh.advance(9000);
+        mesh.stats.delivered
+    }
+    assert_eq!(crossing(&[], false), 0);
+    assert_eq!(crossing(&[4, 5], false), 1);
+    assert_eq!(crossing(&[4, 5], true), 1);
+}
+
+#[test]
+fn endpoint_still_sends_but_does_not_relay() {
+    let mut mesh = Mesh::with_roles(3, 3, 42, 0, &[], Some(&[0, 2]));
+    mesh.send(0, 2, 1);
+    mesh.advance(5000);
+    assert_eq!(mesh.stats.delivered, 0);
+    mesh.send(1, 2, 2);
+    mesh.advance(9000);
+    assert_eq!(mesh.stats.delivered, 1);
 }

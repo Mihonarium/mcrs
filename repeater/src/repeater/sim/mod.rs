@@ -118,6 +118,7 @@ struct Mesh {
     duplicate: u32,
     loss_per_mille: u32,
     cut: Option<usize>,
+    trace: bool,
     stats: Stats,
 }
 const HOUR: u64 = 3_600_000;
@@ -149,7 +150,17 @@ fn probe_id(data: &[u8]) -> Option<u32> {
 }
 
 impl Mesh {
-    fn new(count: usize, width: usize, mut seed: u64, drift: i64) -> Self {
+    fn new(count: usize, width: usize, seed: u64, drift: i64) -> Self {
+        Self::with_roles(count, width, seed, drift, &[], None)
+    }
+    fn with_roles(
+        count: usize,
+        width: usize,
+        mut seed: u64,
+        drift: i64,
+        deferred: &[usize],
+        relays: Option<&[usize]>,
+    ) -> Self {
         let time = Rc::new(Cell::new(0));
         let mut nodes = Vec::new();
         for id in 0..count {
@@ -157,7 +168,10 @@ impl Mesh {
             // Avoid giving adjacent radios shifted copies of the same RNG stream.
             let radio_seed =
                 seed ^ seed.rotate_left(29) ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            let port = Rc::new(Port::new(time.clone(), id, radio_seed, ppm));
+            let mut port = Port::new(time.clone(), id, radio_seed, ppm);
+            port.defer = deferred.contains(&id);
+            port.relay = relays.is_none_or(|ids| ids.contains(&id));
+            let port = Rc::new(port);
             let mut n = Node {
                 port,
                 flash: Flash::default(),
@@ -185,6 +199,7 @@ impl Mesh {
             duplicate: 0,
             loss_per_mille: 0,
             cut: None,
+            trace: false,
             stats: Stats::default(),
         };
         for i in 0..count {
@@ -340,6 +355,17 @@ impl Mesh {
         }
         for frame in frames {
             self.stats.tx += 1;
+            if self.trace
+                && let Some(id) = probe_id(&frame.data)
+            {
+                std::println!(
+                    "MCRS_TX {} {} {} {}",
+                    id,
+                    frame.from,
+                    self.time.get(),
+                    frame.end
+                );
+            }
             let mut targets = Vec::new();
             for &i in &self.nodes[frame.from].peers {
                 if !self.connected(frame.from, i) || self.nodes[i].task.is_none() {
