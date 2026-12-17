@@ -1,0 +1,5 @@
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/lora-rs/lora-rs"]
+required-git-spec = "rev"

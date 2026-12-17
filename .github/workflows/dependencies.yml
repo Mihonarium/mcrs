@@ -1,0 +1,39 @@
+name: Dependency policy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '37 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install pinned tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir dependency-tools
+          install_tool() {
+            curl -fsSL --retry 3 "https://github.com/$2" -o tool.tar
+            echo "$3  tool.tar" | sha256sum --check -
+            tar xf tool.tar -C dependency-tools --strip-components=1 --wildcards "*/$1"
+          }
+          install_tool cargo-deny EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          install_tool cargo-vet mozilla/cargo-vet/releases/download/v0.10.5/cargo-vet-x86_64-unknown-linux-gnu.tar.xz b4f365ae6acf5f4600e3d4f39102e1ea01228e8b91690ca928324a0aadc267ae
+          install_tool cargo-audit rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+          echo "$PWD/dependency-tools" >> "$GITHUB_PATH"
+      - name: Test policy and check all lockfiles
+        run: |
+          python3 tools/test-dependencies.py
+          python3 tools/check-dependencies.py

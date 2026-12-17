@@ -39,12 +39,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
   build_esp32:
     name: ${{ matrix.board.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -52,21 +51,19 @@ jobs:
           - id: heltec-v3
             name: Heltec V3
             build_target: esp32s3
-            make_target: heltec-v3-bins
           - id: heltec-v4
             name: Heltec V4
             build_target: esp32s3
-            make_target: heltec-v4-bins
           - id: heltec-wsl3
             name: Heltec WSL3
             build_target: esp32s3
-            make_target: heltec-wsl3-bins
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: neilalexander/mcrs
+          persist-credentials: false
           ref: ${{ inputs.REF || '' }}
           fetch-depth: 0
 
@@ -81,7 +78,9 @@ jobs:
           echo "profile_suffix=${profile:+-}${profile// /_}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust for Xtensa
-        uses: esp-rs/xtensa-toolchain@v1.7.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         with:
           version: "1.95.0.0" # esp-hal 1.1.2 startup code is incompatible with Rust 1.99+.
           buildtargets: ${{ matrix.board.build_target }}
@@ -89,26 +88,16 @@ jobs:
           ldproxy: false
           override: false
 
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo
-            platform/esp32/target
-          key: cargo-${{ runner.os }}-${{ github.job }}-${{ matrix.board.id }}-${{ hashFiles('platform/esp32/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ github.job }}-${{ matrix.board.id }}-
-
       - name: Install espflash
         run: cargo install espflash --version 4.4.0 --locked
 
       - name: Build images
         env:
-          VERSION: ${{ steps.version.outputs.version }}
           PROFILE: ${{ inputs.PROFILE || '' }}
-        run: make VERSION="$VERSION" ${{ matrix.board.make_target }}
+        run: bash tools/release-build.sh ${{ matrix.board.id }}
 
       - name: Upload images
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.board.id }}${{ steps.version.outputs.profile_suffix }}-firmware-${{ steps.version.outputs.version }}
           path: dist/*.bin
@@ -116,7 +105,7 @@ jobs:
 
   build_nrf52840:
     name: ${{ matrix.board.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -124,25 +113,22 @@ jobs:
           - id: rak4631
             name: RAK4631
             binary: mcrs-rak4631
-            uf2_base: "0x26000"
           - id: solar-p1
             name: Solar P1
             binary: mcrs-solar-p1
-            uf2_base: "0x27000"
           - id: xiao-nrf52840
             name: XIAO nRF52840
             binary: mcrs-xiao-nrf52840
-            uf2_base: "0x27000"
           - id: heltec-t096
             name: Heltec T096
             binary: mcrs-heltec-t096
-            uf2_base: "0x26000"
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: neilalexander/mcrs
+          persist-credentials: false
           ref: ${{ inputs.REF || '' }}
           fetch-depth: 0
 
@@ -166,48 +152,90 @@ jobs:
       - name: Install legacy DFU packaging tool
         run: pipx install adafruit-nrfutil==0.5.3.post16
 
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo
-            platform/nrf52840/target
-          key: cargo-${{ runner.os }}-${{ github.job }}-${{ matrix.board.id }}-${{ hashFiles('platform/nrf52840/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ github.job }}-${{ matrix.board.id }}-
-
       - name: Build firmware
-        working-directory: platform/nrf52840
         env:
-          MCRS_PROFILE: ${{ inputs.PROFILE || '' }}
-        run: cargo build --release --locked --bin ${{ matrix.board.binary }}
+          PROFILE: ${{ inputs.PROFILE || '' }}
+        run: bash tools/release-build.sh ${{ matrix.board.id }}
 
       - name: Collect image
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PROFILE_SUFFIX: ${{ steps.version.outputs.profile_suffix }}
         run: |
-          mkdir -p dist
-          cp "platform/nrf52840/target/thumbv7em-none-eabi/release/${{ matrix.board.binary }}" "dist/${{ matrix.board.binary }}${{ steps.version.outputs.profile_suffix }}-$VERSION.elf"
-
-      - name: Create UF2
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          arm-none-eabi-objcopy -O binary "platform/nrf52840/target/thumbv7em-none-eabi/release/${{ matrix.board.binary }}" "dist/${{ matrix.board.binary }}.bin"
-          python3 tools/nrf-uf2.py --base ${{ matrix.board.uf2_base }} "dist/${{ matrix.board.binary }}.bin" "dist/${{ matrix.board.binary }}${{ steps.version.outputs.profile_suffix }}-$VERSION.uf2"
+          cp "platform/nrf52840/target/thumbv7em-none-eabi/release/${{ matrix.board.binary }}" "dist/${{ matrix.board.binary }}$PROFILE_SUFFIX-$VERSION.elf"
 
       - name: Create OTA DFU ZIP
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PROFILE_SUFFIX: ${{ steps.version.outputs.profile_suffix }}
         run: |
           # Adafruit bootloaders use legacy DFU packages for mobile OTA updates.
-          adafruit-nrfutil dfu genpkg --dev-type 0x0052 --application "dist/${{ matrix.board.binary }}.bin" "dist/${{ matrix.board.binary }}${{ steps.version.outputs.profile_suffix }}-$VERSION-dfu-ota.zip"
+          adafruit-nrfutil dfu genpkg --dev-type 0x0052 --application "dist/${{ matrix.board.binary }}.bin" "dist/${{ matrix.board.binary }}$PROFILE_SUFFIX-$VERSION-dfu-ota.zip"
+          python3 tools/canonical-dfu.py "dist/${{ matrix.board.binary }}$PROFILE_SUFFIX-$VERSION-dfu-ota.zip"
 
       - name: Upload image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.board.id }}${{ steps.version.outputs.profile_suffix }}-firmware-${{ steps.version.outputs.version }}
           path: |
             dist/*.elf
             dist/*.uf2
             dist/*.zip
+          if-no-files-found: error
+
+  attest:
+    name: Sign firmware provenance
+    needs: [build_esp32, build_nrf52840]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.repository == 'neilalexander/mcrs' &&
+      github.workflow_ref == format('{0}/.github/workflows/build-images.yml@{1}', github.repository, github.ref) &&
+      !inputs.REF && !inputs.PROFILE
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # Never check out or run repository code in the signing job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: '*-firmware-*'
+          path: images
+          merge-multiple: true
+      - name: Check complete matrix and record digests
+        working-directory: images
+        run: |
+          shopt -s nullglob
+          esp=(*.bin)
+          uf2=(*.uf2)
+          dfu=(*.zip)
+          elf=(*.elf)
+          [[ ${#esp[@]} == 6 && ${#uf2[@]} == 4 && ${#dfu[@]} == 4 && ${#elf[@]} == 4 ]]
+          export LC_ALL=C
+          sha256sum -- * > ../SHA256SUMS
+      - id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            images/*
+            SHA256SUMS
+          create-storage-record: false
+      - name: Collect signed evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" provenance.jsonl
+          gh attestation verify SHA256SUMS --bundle provenance.jsonl \
+            --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build-images.yml" \
+            --deny-self-hosted-runners
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-evidence
+          path: |
+            SHA256SUMS
+            provenance.jsonl
           if-no-files-found: error

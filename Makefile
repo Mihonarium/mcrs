@@ -36,7 +36,7 @@ VERSION := unknown
 endif
 
 heltec-v3-build:
-	cd platform/esp32 && cargo +esp build --release --bin mcrs-heltec_v3
+	cd platform/esp32 && cargo +esp build --release --locked --bin mcrs-heltec_v3
 
 NRF_BOARDS := rak4631 solar-p1 xiao-nrf52840 heltec-t096
 .PHONY: $(addsuffix -build,$(NRF_BOARDS)) $(addsuffix -uf2,$(NRF_BOARDS))
@@ -79,7 +79,7 @@ heltec-v3-upgrade-bin: heltec-v3-build | $(DIST_DIR)
 		../../$(DIST_DIR)/mcrs-heltec-v3$(PROFILE_SUFFIX)-$(VERSION)-upgrade.bin
 
 heltec-v4-build:
-	cd platform/esp32 && cargo +esp build --release --bin mcrs-heltec_v4
+	cd platform/esp32 && cargo +esp build --release --locked --bin mcrs-heltec_v4
 
 heltec-v4-run heltec-v4-flash:
 	cd platform/esp32 && cargo +esp run --release --bin mcrs-heltec_v4
@@ -109,7 +109,7 @@ heltec-v4-upgrade-bin: heltec-v4-build | $(DIST_DIR)
 		../../$(DIST_DIR)/mcrs-heltec-v4$(PROFILE_SUFFIX)-$(VERSION)-upgrade.bin
 
 heltec-wsl3-build:
-	cd platform/esp32 && cargo +esp build --release --bin mcrs-heltec_wsl3
+	cd platform/esp32 && cargo +esp build --release --locked --bin mcrs-heltec_wsl3
 
 heltec-wsl3-run heltec-wsl3-flash:
 	cd platform/esp32 && cargo +esp run --release --bin mcrs-heltec_wsl3

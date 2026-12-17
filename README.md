@@ -47,6 +47,8 @@ Note: MCRS currently defaults to the UK frequency 869.618MHz at 62.5KHz BW, SF8,
 
 Codex helped to write some, but not all, of this code. Special thanks to the https://coreprotocol.org team as their documentation made this possible. Fuzzing code is provided for the packet decoder.
 
+[Verify and independently rebuild release firmware](RELEASES.md)
+
 ### Hardware
 
 * Heltec v3: Tested, working.

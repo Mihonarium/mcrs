@@ -1,6 +1,7 @@
 //! Platform-independent repeater firmware. A board crate implements
 //! [`Platform`] and runs a [`Repeater`] on it.
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
 
 pub mod app;

@@ -1,5 +1,6 @@
 //! The SX1262 LoRa transceiver as a repeater [`Radio`].
 #![no_std]
+#![forbid(unsafe_code)]
 
 mod metrics;
 #[cfg(test)]

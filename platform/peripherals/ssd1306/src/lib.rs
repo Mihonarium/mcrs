@@ -1,4 +1,5 @@
 #![no_std]
+#![forbid(unsafe_code)]
 
 use embedded_hal::{
     digital::OutputPin,
