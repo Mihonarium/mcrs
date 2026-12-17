@@ -11,9 +11,10 @@ import threading
 import time
 from pathlib import Path
 
-import pacing
 import serial
 from Crypto.Cipher import AES
+
+import pacing
 
 
 def channel(key):
@@ -164,7 +165,7 @@ def main():
         action="store_true",
         help="Remember recent forwarded group texts for ten minutes",
     )
-    pacing.add_args(parser, default=3)
+    pacing.add_args(parser, default=3, schedule=False)
     opts = parser.parse_args()
     if not opts.key and not opts.access and not opts.echo_guard:
         parser.error("Specify --key and --name or --access or --echo-guard")

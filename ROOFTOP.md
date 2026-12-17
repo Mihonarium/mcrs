@@ -1,5 +1,7 @@
 # Rooftop access and route experiments
 
+For automatic offline scheduling without a roster, see [Distributed TDMA](TDMA.md).
+
 All new behavior is opt-in. Existing companions and repeaters use their usual
 wire format. The stock phone app does not implement the scheduling or history
 tools here. The rooftop interface is a local USB text terminal, separate from

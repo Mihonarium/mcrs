@@ -6,8 +6,9 @@ import secrets
 import sys
 import time
 
-import pacing
 from meshcore import EventType, MeshCore
+
+import pacing
 from roof import seal
 
 
@@ -47,11 +48,8 @@ async def broadcast(mc, index, text, opts, wait=None):
     sub = mc.subscribe(EventType.RX_LOG_DATA, observe)
     try:
         for attempt in range(1 + int(opts.retry)):
-            if not attempt or opts.turn:
-                try:
-                    await asyncio.wait_for(heard.wait(), pacing.delay(opts))
-                except TimeoutError:
-                    pass
+            if not attempt or opts.turn or getattr(opts, "schedule", None):
+                await pacing.pause(opts, heard)
             if heard.is_set():
                 break
             stamp = int(time.time())

@@ -441,6 +441,16 @@ fn rooftop_console_is_local_and_uses_normal_queue() {
     assert_eq!(local("roof access 700"), "ROOF ok");
     assert_eq!(local(frame), "ROOF queued");
     assert_eq!(ctx.status().outbound_queue_len, 1);
+    // Same full-length zero-hop vector as stock-frame.sh.
+    let timing = "roof send 1a0037871894399d788073dc5d7c649727f22b41791e9c4935e2515bf1041c64949e9df36279a7d7a54dc0ce6405915bfd21e8d87beac7662afdee2168957bab2755d27995";
+    let _ = block_on(handle_privileged_tcp_command("roof coord 37", &ctx));
+    assert_eq!(local(timing), "ROOF invalid");
+    assert_eq!(local("roof coord 37"), "ROOF ok");
+    assert_eq!(local("roof local"), "ROOF empty");
+    assert_eq!(local("roof access 700 1250"), "ROOF ok");
+    assert_eq!(local(timing), "ROOF queued");
+    assert!(local("roof load").starts_with("ROOF load "));
+    assert_eq!(ctx.status().outbound_queue_len, 2);
     assert_eq!(local("roof off"), "ROOF ok");
     assert!(ctx.control.roof.access.get().is_none());
     assert_eq!(local(frame), "ROOF invalid");

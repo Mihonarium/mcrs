@@ -117,7 +117,7 @@ async def deliver(
                 if confirmed(item):
                     continue
                 if pace:
-                    await asyncio.sleep(pacing.delay(pace))
+                    await pacing.pause(pace)
                     if confirmed(item):
                         continue
                 route = None

@@ -11,6 +11,8 @@ use mcrs_protocol::{Payload, RouteType};
 pub(crate) struct Roof {
     channel: Cell<Option<u8>>,
     inbox: RefCell<VecDeque<Vec<u8>>>,
+    coordination: Cell<Option<u8>>,
+    local: RefCell<VecDeque<Vec<u8>>>,
     dropped: Cell<u32>,
     pub access: Cell<Option<Window>>,
     postponed: Cell<u32>,
@@ -23,6 +25,7 @@ pub(crate) struct Window {
     start: u64,
     phase: u64,
     lifetime: u64,
+    width: u64,
 }
 impl Window {
     pub(crate) fn new(start: u64, phase: u64, lifetime: u64) -> Option<Self> {
@@ -30,7 +33,16 @@ impl Window {
             start,
             phase,
             lifetime,
+            width: 1000,
         })
+    }
+    fn timed(start: u64, input: &str) -> Option<Self> {
+        let mut parts = input.split_whitespace();
+        let mut w = Self::new(start, parts.next()?.parse().ok()?, 90000)?;
+        if let Some(ms) = parts.next() {
+            w.width = ms.parse().ok()?;
+        }
+        (parts.next().is_none() && matches!(w.width, 750 | 1000 | 1250)).then_some(w)
     }
     // Hold forwards that would straddle the boundary. Never permanently
     // strand a packet that cannot fit in the 4 s forwarding interval.
@@ -43,10 +55,10 @@ impl Window {
         }
         let phase = (self.phase + elapsed % 5000) % 5000;
         let air = u64::from(air) + 30;
-        if phase < 1000 {
-            (1000 - phase) as u32
-        } else if air <= 3750 && phase + air > 5000 {
-            (6000 - phase) as u32
+        if phase < self.width {
+            (self.width - phase) as u32
+        } else if air <= 4750 - self.width && phase + air > 5000 {
+            (5000 + self.width - phase) as u32
         } else {
             0
         }
@@ -99,6 +111,35 @@ impl Roof {
         let Some(channel) = self.channel.get() else {
             return;
         };
+        if p.route_type == RouteType::Direct
+            && let Some(control) = self.coordination.get()
+        {
+            // Only zero-hop group packets are exposed. Keep the ordinary inbox independent.
+            if p.normal_path().is_none_or(|path| path.hop_count() != 0) {
+                return;
+            }
+            match &p.payload {
+                Payload::GroupData(g) if g.channel_hash == control && g.ciphertext.len() == 64 => {}
+                Payload::GroupText(g)
+                    if g.channel_hash == channel
+                        && !g.ciphertext.is_empty()
+                        && g.ciphertext.len() <= 64
+                        && g.ciphertext.len().is_multiple_of(16) => {}
+                _ => return,
+            }
+            if let Ok(data) = p.encode() {
+                let mut q = self.local.borrow_mut();
+                if q.contains(&data) {
+                    return;
+                }
+                if q.len() >= 8 {
+                    q.pop_front();
+                    self.dropped.set(self.dropped.get().saturating_add(1));
+                }
+                q.push_back(data);
+            }
+            return;
+        }
         let Payload::GroupText(g) = &p.payload else {
             return;
         };
@@ -140,11 +181,24 @@ fn valid(data: &[u8], channel: Option<u8>) -> bool {
         && Some(data[2]) == channel
         && Packet::decode(data).is_ok()
 }
+fn valid_local(data: &[u8], r: &Roof) -> bool {
+    let (Some(channel), Some(control)) = (r.channel.get(), r.coordination.get()) else {
+        return false;
+    };
+    if data.len() < 21 || data.len() > 69 || !(data.len() - 5).is_multiple_of(16) || data[1] != 0 {
+        return false;
+    }
+    ((data[0] == 0x1a && data[2] == control && data.len() == 69)
+        || (data[0] == 0x16 && data[2] == channel))
+        && Packet::decode(data).is_ok()
+}
 pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str) -> String {
     let r = &ctx.control.roof;
     let now = ctx.platform.now_millis();
     if arg == "off" {
         r.guard(false);
+        r.coordination.set(None);
+        r.local.borrow_mut().clear();
         r.channel.set(None);
         r.inbox.borrow_mut().clear();
         r.access.set(None);
@@ -162,8 +216,15 @@ pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str
                 .get()
                 .is_some_and(|w| now.saturating_sub(w.start) < w.lifetime)
         );
-    } else if arg == "poll" {
-        let Some(frame) = r.inbox.borrow_mut().pop_front() else {
+    } else if arg == "load" {
+        let s = ctx.status();
+        return format!(
+            "ROOF load {} {} {} {}",
+            s.uptime_millis, s.tx_airtime_ms, s.rx_airtime_ms, s.outbound_queue_len
+        );
+    } else if arg == "poll" || arg == "local" {
+        let q = if arg == "local" { &r.local } else { &r.inbox };
+        let Some(frame) = q.borrow_mut().pop_front() else {
             return "ROOF empty".into();
         };
         let mut line = String::from("ROOF rx ");
@@ -177,16 +238,25 @@ pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str
     {
         if r.channel.replace(Some(hash)) != Some(hash) {
             r.inbox.borrow_mut().clear();
+            r.coordination.set(None);
+            r.local.borrow_mut().clear();
+        }
+    } else if let Some(value) = arg.strip_prefix("coord ")
+        && value.len() == 2
+        && r.channel.get().is_some()
+        && let Ok(hash) = u8::from_str_radix(value, 16)
+    {
+        if r.coordination.replace(Some(hash)) != Some(hash) {
+            r.local.borrow_mut().clear();
         }
     } else if arg == "access off" {
         r.access.set(None)
     } else if let Some(value) = arg.strip_prefix("access ")
-        && let Ok(phase) = value.parse()
-        && let Some(w) = Window::new(now, phase, 90000)
+        && let Some(w) = Window::timed(now, value)
     {
         r.access.set(Some(w));
     } else if let Some(data) = arg.strip_prefix("send ").and_then(decode)
-        && valid(&data, r.channel.get())
+        && (valid(&data, r.channel.get()) || valid_local(&data, r))
     {
         return if ctx.enqueue_outbound(data).is_ok() {
             "ROOF queued"
@@ -202,6 +272,29 @@ pub(super) fn command<P: Platform, S: Storage>(ctx: &AppContext<P, S>, arg: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_only_when_enabled() {
+        let r = Roof::default();
+        r.channel.set(Some(7));
+        let mut d = alloc::vec![0x1a, 0, 8, 0, 0];
+        d.resize(69, 1);
+        assert!(!valid_local(&d, &r));
+        r.coordination.set(Some(8));
+        assert!(valid_local(&d, &r));
+        r.receive(&Packet::decode(&d).unwrap());
+        assert_eq!(r.local.borrow().len(), 1);
+        d[0] = 0x19;
+        assert!(!valid_local(&d, &r));
+        d[0] = 0x16;
+        assert!(!valid_local(&d, &r));
+        d[2] = 7;
+        assert!(valid_local(&d, &r));
+        d[1] = 1;
+        assert!(!valid_local(&d, &r));
+        assert_eq!(Window::timed(0, "0 750").unwrap().wait(800, 100), 0);
+        assert_eq!(Window::timed(0, "0 1250").unwrap().wait(800, 100), 450);
+        assert!(Window::timed(0, "0 4999").is_none());
+    }
     #[test]
     fn boundaries() {
         let w = Window::new(3000, 4900, 90000).unwrap();
