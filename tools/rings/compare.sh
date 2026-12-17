@@ -25,6 +25,11 @@ exe=$(python3 -c 'import json,sys
 [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
 print(path)' < "$work/build.jsonl")
 cd "$root"
+if [[ ${1:-} == houses ]]; then
+    shift
+    python3 tools/coverage/houses.py "$exe" "$@"
+    exit 0
+fi
 if [[ ${1:-} == local ]]; then
     python3 tools/coverage/stock_local.py "$work/libstock.so"
     exit 0

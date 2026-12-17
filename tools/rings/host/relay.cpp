@@ -62,8 +62,9 @@ struct Device : Radio, MillisecondClock, RNG, RTCClock {
     bool isReceiving() override { return busy; }
 };
 struct Relay : Mesh {
+    int hop_limit = std::getenv("MCRS_STOCK_HOPS") ? std::atoi(std::getenv("MCRS_STOCK_HOPS")) : 64;
     Relay(Device& d, PacketManager& m, MeshTables& t) : Mesh(d,d,d,d,m,t) {}
-    bool allowPacketForward(const Packet* p) override { return p->getPathHashCount() < 64; }
+    bool allowPacketForward(const Packet* p) override { return p->getPathHashCount() < hop_limit; }
     int calcRxDelay(float, uint32_t) const override { return 0; }
     uint32_t getRetransmitDelay(const Packet* p) override {
         auto ms = _radio->getEstAirtimeFor(2 + p->getPathByteLen() + p->payload_len);

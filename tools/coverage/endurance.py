@@ -14,7 +14,7 @@ from tdma import Codec, Node, phase
 H = 3600000
 
 
-def run(n, bridge, seed, hours=72, latency=35):
+def run(n, bridge, seed, hours=72, latency=35, links=None):
     rng = random.Random(seed)
     codec = Codec(bytes(32), bytes(16))
     ids = list(range(n))
@@ -26,12 +26,22 @@ def run(n, bridge, seed, hours=72, latency=35):
 
     states = [{"id": 1 + i * 33, "seq": 0, "high": {}} for i in ids]
 
+    if links is not None:
+        # Stable random site identities. Distinct IDs may select the same turn.
+        for state, ident in zip(
+            states, random.Random(seed + 300).sample(range(1, 2**32), n), strict=True
+        ):
+            state["id"] = ident
+        nearby = [
+            (adj.union(*(links[k] for k in adj)) - {i}) for i, adj in enumerate(links)
+        ]
+
     def boot(i, t):
         rand = random.Random(seed * 100000 + t + i)
         return Node(codec, states[i], clock(i, t), rand, rand.getrandbits)
 
     nodes = [boot(i, 0) for i in ids]
-    cut = hours * H // 3
+    cut = hours * H // 3 if links is None else hours * H + 1
     heal = cut * 2
     stop = heal + cut // 3
     start = stop + cut // 3
@@ -40,6 +50,8 @@ def run(n, bridge, seed, hours=72, latency=35):
         return i != 0 or not stop <= t < start
 
     def link(i, j, t):
+        if links is not None:
+            return j in links[i]
         return (
             i != j
             and online(i, t)
@@ -80,6 +92,10 @@ def run(n, bridge, seed, hours=72, latency=35):
                 nodes[0] = boot(0, t)
             p = periods[sum(t >= k for k in (cut, heal, stop, start))]
             active = [j for j in ids if online(j, t)]
+            if links is not None:
+                p = periods[int(t >= H // 2)]
+                p["checks"] += 1
+                all_ok = True
             for j in active:
                 a = nodes[j]
                 root = min(
@@ -87,6 +103,8 @@ def run(n, bridge, seed, hours=72, latency=35):
                     for k in active
                     if not cut <= t < heal or (k < n // 2) == (j < n // 2)
                 )
+                if links is not None:
+                    root = min(ids, key=lambda k: nodes[k].id)
                 ok = a.wait(clock(j, t)) is not None
                 correct = (
                     a.root == nodes[root].id
@@ -100,11 +118,17 @@ def run(n, bridge, seed, hours=72, latency=35):
                 conflict = any(
                     nodes[k].slot == a.slot and link(k, j, t) for k in active
                 )
+                if links is not None:
+                    conflict = any(nodes[k].slot == a.slot for k in nearby[j])
+                    all_ok = all_ok and ok and correct and not conflict
+                    p["no_slot"] += a.slot == 255
                 p["samples"] += 1
                 p["scheduled"] += ok
                 p["wrong"] += ok and not correct
                 p["conflict"] += ok and conflict
                 p["usable"] += ok and correct and not conflict
+            if links is not None:
+                p["everyone"] += all_ok
             continue
         if i == n + 1:
             # Conditional on an ordinary flood reaching the component.
