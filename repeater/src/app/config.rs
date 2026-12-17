@@ -3057,6 +3057,7 @@ mod tests {
             Mode::Learn,
             Mode::Adaptive,
             Mode::Redundant,
+            Mode::Backup,
             Mode::Off,
         ] {
             app.set_congestion(mode);

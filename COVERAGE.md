@@ -108,3 +108,5 @@ unconfirmed and exit 3 means missing requested replies despite delivery.
 Neither an ACK nor a text reply proves who read the message. This is
 separate from the group broadcast simulations. Test on a small roster
 before use. Unit tests exercise the Python library with a simulated radio.
+
+See [rooftop access and routing](ROOFTOP.md) for opt-in local channel access, measured backup selection, multipath check-ins and synchronized listening.

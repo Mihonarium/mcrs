@@ -135,6 +135,12 @@ impl Cli {
         let command = String::from(core::str::from_utf8(&self.line[..self.len]).unwrap_or(""));
         self.len = 0;
 
+        if let Some(arg) = command.trim().strip_prefix("roof ") {
+            return Some(CliResponse {
+                text: super::roof::command(context, arg),
+                post_reply: None,
+            });
+        }
         handle_command(command.trim(), context, CliRequest::serial()).await
     }
 }
@@ -1754,7 +1760,9 @@ async fn handle_set_command<P: Platform, S: Storage>(
 
     if let Some(value) = config.strip_prefix("congestion ").map(str::trim) {
         let Some(mode) = super::congestion::Mode::parse(value) else {
-            return String::from("Error, expected off, guard, adaptive or redundant");
+            return String::from(
+                "Error, expected off, guard, stock, wide, surge, learn, adaptive, redundant or backup",
+            );
         };
         return match context
             .update_config(|config| {

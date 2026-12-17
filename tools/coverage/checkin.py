@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pacing
+
 
 def unique_names(pairs):
     data = dict(pairs)
@@ -47,7 +49,9 @@ def plan(roster, message, replies=False):
     return items
 
 
-async def deliver(mc, items, rounds=2, spacing=5, wait=30, archive=None):
+async def deliver(
+    mc, items, rounds=2, spacing=5, wait=30, archive=None, routes=None, pace=None
+):
     from meshcore import EventType
 
     contacts = [c["public_key"].lower() for c in mc.contacts.values()]
@@ -61,6 +65,8 @@ async def deliver(mc, items, rounds=2, spacing=5, wait=30, archive=None):
     def ack(event):
         code = event.attributes.get("code")
         if code in codes:
+            if routes:
+                routes.confirmed(code)
             items[codes[code]]["radio"] = True
             changed.set()
         elif len(early) < 128:
@@ -110,6 +116,17 @@ async def deliver(mc, items, rounds=2, spacing=5, wait=30, archive=None):
             for prefix, item in items.items():
                 if confirmed(item):
                     continue
+                if pace:
+                    await asyncio.sleep(pacing.delay(pace))
+                    if confirmed(item):
+                        continue
+                route = None
+                if routes:
+                    route = await routes.select(
+                        mc, item["key"], attempt > 0 and attempt == rounds - 1
+                    )
+                    if confirmed(item):
+                        continue
                 item.setdefault("timestamp", int(time.time()))
                 item["attempts"] += 1
                 event = await mc.commands.send_msg(
@@ -126,7 +143,11 @@ async def deliver(mc, items, rounds=2, spacing=5, wait=30, archive=None):
                             "Ambiguous receipt code, results inconclusive"
                         )
                     codes[code] = prefix
+                    if routes:
+                        routes.sent(code, item["key"], route)
                     if code in early:
+                        if routes:
+                            routes.confirmed(code)
                         item["radio"] = True
                     grace = max(
                         grace,
@@ -146,6 +167,8 @@ async def deliver(mc, items, rounds=2, spacing=5, wait=30, archive=None):
                 break
         if archive is not None and not all(i["reply"] for i in items.values()):
             await asyncio.sleep(wait)
+        if routes:
+            await routes.finish(mc, items)
         return all(confirmed(i) for i in items.values())
     finally:
         report()
@@ -165,7 +188,19 @@ async def main():
         type=Path,
         help="Fetch the radio inbox and archive incoming text in a new private JSONL file",
     )
+    pacing.add_args(parser)
+    parser.add_argument(
+        "--routes",
+        type=Path,
+        help="Store local path history and allow changing contact routes on this companion",
+    )
     opts = parser.parse_args()
+    pacing.delay(opts)
+    routes = None
+    if opts.routes:
+        from paths import Routes
+
+        routes = Routes(opts.routes)
     items = plan(
         json.loads(opts.roster.read_text(), object_pairs_hook=unique_names),
         sys.stdin.read().strip(),
@@ -200,7 +235,9 @@ async def main():
         try:
             if (await mc.commands.get_contacts()).is_error():
                 raise RuntimeError("Cannot load contacts")
-            ok = await deliver(mc, items, opts.rounds, archive=archive)
+            ok = await deliver(
+                mc, items, opts.rounds, archive=archive, routes=routes, pace=opts
+            )
             if not ok:
                 return 2
             return 3 if archive and not all(i["reply"] for i in items.values()) else 0

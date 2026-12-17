@@ -1,4 +1,5 @@
     if port.relay && (std::env::var_os("STOCK").is_some()
+        || (std::env::var_os("MCRS_ALT_STOCK").is_some() && port.id % 2 == 1)
         || (std::env::var_os("MIX").is_some() && !port.defer)) {
         #[link(name = "stock")]
         unsafe extern "C" {

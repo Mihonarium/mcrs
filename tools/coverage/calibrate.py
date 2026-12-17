@@ -58,6 +58,29 @@ def routes(n, good, remove=None):
     return result
 
 
+def backbone(n, good, limit=5):
+    """Greedy pruning preserving directed reachability under any one roof outage."""
+    roofs = set(range(n, 2 * n))
+
+    def reachable(disabled):
+        graph = {i: vs - disabled for i, vs in good.items() if i not in disabled}
+        return {pair for pair, h in routes(n, graph).items() if h <= limit}
+
+    initial = reachable(set())
+    # Do not reduce coverage if the installation is already partitioned.
+    if len(initial) != n * (n - 1):
+        return []
+    required = {i: reachable({i}) for i in roofs}
+    backup = set()
+    for site in sorted(roofs, key=lambda i: (len(good.get(i, ())), i)):
+        skip = backup | {site}
+        if reachable(skip) != initial:
+            continue
+        if all(required[j] <= reachable(skip | {j}) for j in roofs - skip):
+            backup = skip
+    return sorted(backup)
+
+
 def calibrate(coords, rows, n, minimum=20, threshold=0.8):
     ids = set(range(2 * n))
     if set(coords) != ids:
@@ -142,6 +165,7 @@ def calibrate(coords, rows, n, minimum=20, threshold=0.8):
                     f"{a} {b} {median.get((a, b), -160)} {median.get((b, a), -160)}"
                 )
     result = {
+        "backup_candidates": backbone(n, good),
         "relay_overlap": overlap,
         "links": links,
         "unmeasured_directions": 2 * n * (2 * n - 1) - len(samples),

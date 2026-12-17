@@ -12,6 +12,7 @@ pub(crate) enum Mode {
     Learn,
     Adaptive,
     Redundant,
+    Backup,
 }
 impl Mode {
     pub(super) fn stock_timing(self) -> bool {
@@ -29,6 +30,7 @@ impl Mode {
             "stock" => Some(Self::Stock),
             "guard" => Some(Self::Guard),
             "adaptive" => Some(Self::Adaptive),
+            "backup" => Some(Self::Backup),
             "redundant" => Some(Self::Redundant),
             _ => None,
         }
@@ -42,13 +44,15 @@ impl Mode {
             Self::Stock => "stock",
             Self::Guard => "guard",
             Self::Adaptive => "adaptive",
+            Self::Backup => "backup",
             Self::Redundant => "redundant",
         }
     }
 }
 
 #[derive(Default)]
-pub(super) struct Control {
+pub(crate) struct Control {
+    pub roof: super::roof::Roof,
     pub mode: Cell<Mode>,
     pub widened: Cell<u32>,
     pub avoided: Cell<u32>,
@@ -152,7 +156,7 @@ impl History {
 }
 impl Control {
     pub(super) fn learn(&self, packet: &Packet, sig: [u8; 8], now: u64) {
-        if self.mode.get() != Mode::Learn {
+        if !matches!(self.mode.get(), Mode::Learn | Mode::Backup) {
             return;
         }
         let Some(path) = packet.normal_path() else {
@@ -170,6 +174,18 @@ impl Control {
         self.history
             .borrow_mut()
             .record(sig, now, hops, path.hash_size().size() as u8, via)
+    }
+    // Only designated backup sites may suppress after a survey. Require
+    // recent, repeated evidence plus two live witnesses on this packet.
+    pub(super) fn covered(&self, now: u64) -> bool {
+        self.history
+            .borrow()
+            .peers
+            .iter()
+            .filter(|p| p.count >= 3 && now.saturating_sub(p.last) < 60000)
+            .take(2)
+            .count()
+            == 2
     }
     pub(super) fn group_delay(&self, now: u64, air: u32, random: u32) -> u32 {
         let mode = self.mode.get();
@@ -288,7 +304,8 @@ impl Class {
                     .map_or(1, |p| p.hop_count().max(1) as u8),
             );
         }
-        if mode == Mode::Redundant
+        if (mode == Mode::Redundant
+            || (mode == Mode::Backup && packet.payload.kind() != PayloadKind::Advert))
             && let Some(path) = packet.normal_path()
         {
             return Self::Secondary {
@@ -405,4 +422,18 @@ fn learn_only_from_distinct_floods_and_expire() {
     assert_eq!(c.group_delay(3000, 200, 250), 450);
     assert_eq!(c.group_delay(303000, 200, 250), 250);
     assert_eq!(c.avoided.get(), 1);
+}
+
+#[test]
+fn backup_needs_two_recent_peers() {
+    let c = Control::default();
+    for i in 0..6u8 {
+        let t = u64::from(i) * 1000;
+        let mut h = c.history.borrow_mut();
+        h.record([i; 8], t, 1, 1, 0);
+        h.record([i; 8], t + 50, 2, 1, 1 + u32::from(i / 3));
+        drop(h);
+        assert_eq!(c.covered(t + 60), i == 5);
+    }
+    assert!(!c.covered(62050));
 }

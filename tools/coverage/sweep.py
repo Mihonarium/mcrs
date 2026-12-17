@@ -47,11 +47,12 @@ def graph(seed, n, reach, correlated=False):
     return "".join(edges)
 
 
-def trial(job):
+def trial(job, experiment=False):
     n, r, seed, hops, mode, exe, schedule, measured = job
     active = n if schedule != "alert" else 1
     with tempfile.NamedTemporaryFile(mode="w") as file:
-        file.write(measured if measured else graph(seed, n, r))
+        data = measured if measured else graph(seed, n, r, experiment)
+        file.write(data)
         file.flush()
         env = {
             k: v
@@ -78,6 +79,63 @@ def trial(job):
         env["MCRS_SIM"] = (
             f"{2 * n} {2 * n} {10 * interval} {interval} 20 30 0 {seed} {active} 100 500 0 1 0 0 48 0 0"
         )
+        if experiment:
+            from calibrate import backbone
+
+            env["MCRS_POLICY"] = "wide"
+            if mode == "stock_cpp":
+                env["STOCK"] = "1"
+                env["MCRS_POLICY"] = "off"
+            if mode in ("mixed", "mixed_access", "mixed_guarded"):
+                env["MCRS_ALT_STOCK"] = "1"
+                if mode != "mixed":
+                    env["MCRS_ACCESS_PHASE"] = "0"
+                if mode == "mixed_guarded":
+                    env["MCRS_ECHO_GUARD"] = "1"
+            if mode in ("backbone", "pruned"):
+                good = collections.defaultdict(set)
+                for line in data.splitlines():
+                    i, j, f, g = map(int, line.split())
+                    if f >= -116:
+                        good[i].add(j)
+                    if g >= -116:
+                        good[j].add(i)
+                env["MCRS_BACKUPS"] = " ".join(map(str, backbone(n, good)))
+            if mode in (
+                "guard",
+                "guarded",
+                "guardroof",
+                "pruned",
+                "short",
+                "shortroof",
+            ):
+                env["MCRS_ECHO_GUARD"] = "1"
+            if mode in (
+                "listen",
+                "half",
+                "offset",
+                "combined",
+                "guarded",
+                "guardroof",
+                "pruned",
+                "short",
+                "shortroof",
+            ):
+                env["MCRS_ACCESS_PHASE"] = "0"
+            if mode == "offset":
+                env["MCRS_ACCESS_PHASE"] = "4500"
+            if mode == "half":
+                env["MCRS_HALF_ACCESS"] = "1"
+            interval = n * 5 if schedule == "access" else 60
+            if mode in ("short", "shortroof"):
+                env["MCRS_LENGTHS"] = "48"
+            origin = n if mode in ("roof", "combined", "guardroof", "shortroof") else 0
+            if schedule.startswith("jitter"):
+                env["MCRS_SCHEDULE"] = "random"
+                env["MCRS_WINDOW"] = str(int(schedule[6:]) * 1000)
+            env["MCRS_SIM"] = (
+                f"{2 * n} {2 * n} {10 * interval} {interval} 20 30 0 {seed} {n} 100 500 {origin} 1 0 0 48 0 0"
+            )
         out = subprocess.check_output(
             [
                 exe,
@@ -100,10 +158,29 @@ def trial(job):
                 origins[k] = (i, t)
             elif i not in rec[k]:
                 rec[k].add(i)
-                if i < n and i != origins[k][0]:
+                if i < n and i != origins[k][0] % n:
                     delays.append(t - origins[k][1])
     a = json.loads(out.split("MCRS_REPORT ")[1].splitlines()[0])
     assert len(origins) == a["sent"] == 10 * active
+    if experiment:
+        hits = [
+            len((rec[k] & set(range(n))) - {i % n}) for k, (i, _) in origins.items()
+        ]
+        return [
+            n,
+            seed,
+            mode,
+            schedule,
+            len(hits),
+            sum(hits),
+            hits.count(n - 1),
+            hits.count(0),
+            a["tx"],
+            a["suppressed"],
+            len(env.get("MCRS_BACKUPS", "").split()),
+            sum(b["tx_ms"] for b in a["boards"]),
+            r,
+        ]
     assert sum(i + 1 in rec[k] for k, (i, _) in origins.items()) == a["delivered"]
     sets = [rec[k] & (set(range(n)) - {i}) for k, (i, _) in origins.items()]
     assert sum(map(len, sets)) == len(delays)
@@ -140,6 +217,11 @@ if __name__ == "__main__":
     p.add_argument(
         "suite",
         choices=[
+            "access",
+            "validate",
+            "echo",
+            "refine",
+            "interop",
             "size",
             "confirm",
             "extend",
@@ -215,6 +297,90 @@ if __name__ == "__main__":
         )
 
     w = csv.writer(sys.stdout)
+    if args.suite in ("access", "validate", "echo", "refine", "interop"):
+        w.writerow(
+            [
+                "homes",
+                "seed",
+                "mode",
+                "schedule",
+                "sent",
+                "hits",
+                "everyone",
+                "nobody",
+                "tx",
+                "suppressed",
+                "backups",
+                "tx_ms",
+                "reach_km",
+            ]
+        )
+        from functools import partial
+
+        cases = (
+            (n, 2.5, s, 5, m, args.exe, t, None)
+            for n in [8, 16]
+            for s in range(1101, 1141)
+            for t in [
+                "random",
+                "access",
+                "burst",
+                "jitter3",
+                "jitter15",
+                "jitter30",
+                "slots",
+            ]
+            for m in (
+                ["wide", "roof"]
+                if t.startswith("jitter") or t == "slots"
+                else ["wide", "listen", "backbone", "roof"]
+            )
+        )
+        if args.suite == "interop":
+            cases = (
+                (16, r, s, 5, m, args.exe, "access", None)
+                for r in [2.5, 5]
+                for s in range(3101, 3131)
+                for m in ["stock_cpp", "mixed", "mixed_access", "mixed_guarded"]
+            )
+        if args.suite == "refine":
+            cases = (
+                (n, r, s, 5, m, args.exe, "access", None)
+                for n in [16, 24]
+                for r in [2.5, 5]
+                for s in range(3101, 3131)
+                for m in ["pruned", "short", "shortroof"]
+            )
+        if args.suite == "echo":
+            cases = (
+                (n, r, s, 5, m, args.exe, "access", None)
+                for n in [16, 24]
+                for r in [2.5, 5]
+                for s in range(3101, 3131)
+                for m in ["guard", "guarded", "guardroof"]
+            )
+        if args.suite == "validate":
+            cases = (
+                (n, r, s, 5, m, args.exe, "access", None)
+                for n in [8, 16, 24]
+                for r in [1, 2.5, 5]
+                for s in range(3101, 3131)
+                for m in [
+                    "wide",
+                    "listen",
+                    "half",
+                    "offset",
+                    "roof",
+                    "combined",
+                    "backbone",
+                ]
+            )
+        with ThreadPoolExecutor(args.workers) as pool:
+            for row in pool.map(partial(trial, experiment=True), cases):
+                w.writerow(row)
+                sys.stdout.flush()
+        sys.exit()
+
     w.writerow(
         [
             "homes",

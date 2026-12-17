@@ -3,6 +3,7 @@ pub(crate) mod battery;
 pub mod cli;
 pub mod config;
 pub(crate) mod congestion;
+pub(crate) mod roof;
 use congestion::{Class, Control};
 mod crypto;
 pub mod discovery;
@@ -128,7 +129,7 @@ pub struct AppContext<P, S> {
     remote_logins: AppMutex<remote::RemoteLoginTable>,
     inbound: Channel<CriticalSectionRawMutex, RxEvent, INBOUND_QUEUE_CAPACITY>,
     outbound: SortedOutboundChannel,
-    control: Control,
+    pub(crate) control: Control,
 
     #[cfg(feature = "mqtt")]
     pub mqtt: mqtt::MqttContext,
@@ -1267,6 +1268,7 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                 &context.received_direct,
                 &context.received_flood,
             );
+            context.control.roof.receive(&protocol_packet);
             let region = context.packet_region_label(&protocol_packet).await;
             protocol_log::log_packet(&protocol_packet, region.as_deref());
             let node_hash = context.node_hash().await;
@@ -1362,6 +1364,21 @@ where
     }
     let mut queued = context.outbound.take(next.index)?;
     let region = context.outbound_region_label(&queued.packet).await;
+    if queued.is_forward && context.control.roof.access.get().is_some() {
+        let now = context.platform.now_millis();
+        let delay = context
+            .control
+            .roof
+            .hold(now, radio_config.packet_airtime_ms(queued.packet.len()));
+        if delay > 0 {
+            // Avoid all waiting relays starting on the same window boundary.
+            let delay = delay + context.platform.random_u32() % 251;
+            context
+                .outbound
+                .defer_current(queued, now.saturating_add(u64::from(delay)));
+            return None;
+        }
+    }
     let transmit_result = match radio.channel_status(context.platform.now_millis()).await {
         Ok(ChannelStatus::Clear) => radio.transmit(&queued.packet).await,
         Ok(ChannelStatus::Receiving { until_ms }) => {
@@ -1446,10 +1463,14 @@ where
     context.outbound.complete_current();
     context.record_packet_sent();
     if let Ok(packet) = Packet::decode(&queued.packet) {
+        context
+            .control
+            .roof
+            .remember(&packet, context.platform.now_millis());
         increment_route_counter(packet.route_type, &context.sent_direct, &context.sent_flood);
         // Remember our own successfully sent broadcasts so a looped-back copy
         // does not turn the source into an extra relay. Never filter direct replies.
-        if context.control.enabled()
+        if (context.control.enabled() || context.control.roof.enabled())
             && !queued.is_forward
             && packet.route_type.is_flood()
             && let Ok(signature) = packet.dedup_signature()
@@ -1675,6 +1696,14 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         return;
     }
 
+    if context
+        .control
+        .roof
+        .echoed(&packet, signature, context.platform.now_millis())
+    {
+        context.duplicates_flood.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let class = Class::for_packet(&packet, context.control.mode.get());
     let encoded_len = encoded.len();
     let delay_ms = if packet.route_type.is_flood() {
@@ -1683,7 +1712,19 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
                 let airtime = config.radio().packet_airtime_ms(encoded_len);
                 let legacy =
                     flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
-                let delay = if config.congestion().stock_timing() {
+                let delay = if config.congestion() == congestion::Mode::Backup
+                    && matches!(class, Class::Secondary { .. })
+                {
+                    let now = context.platform.now_millis();
+                    context.control.learn(&packet, signature, now);
+                    let base =
+                        congestion::stock_delay(airtime, true, context.platform.random_u32());
+                    if context.control.covered(now) {
+                        base.saturating_add(airtime.saturating_mul(3))
+                    } else {
+                        base
+                    }
+                } else if config.congestion().stock_timing() {
                     if matches!(class, Class::Stock(_))
                         && packet.payload.kind() != PayloadKind::Advert
                     {
@@ -1733,6 +1774,8 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         Ok(true) => {}
         Ok(false) => {
             if matches!(class, Class::Secondary { .. })
+                && (context.control.mode.get() != congestion::Mode::Backup
+                    || context.control.covered(context.platform.now_millis()))
                 && context.outbound.suppress(signature, &packet)
             {
                 context.release_forward(signature, true);

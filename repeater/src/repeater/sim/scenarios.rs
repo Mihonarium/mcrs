@@ -234,6 +234,11 @@ fn report() {
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
+    let backups: Vec<usize> = env::var("MCRS_BACKUPS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
     let mut m = Mesh::configured(
         count,
         width as usize,
@@ -242,7 +247,9 @@ fn report() {
         &deferred,
         relays.as_deref(),
         |id| {
-            if secondary.contains(&id) {
+            if backups.contains(&id) {
+                Some(Mode::Backup)
+            } else if secondary.contains(&id) {
                 Some(Mode::Redundant)
             } else {
                 policy
@@ -316,6 +323,7 @@ fn report() {
         for i in 0..burst {
             let at = t + match schedule.as_str() {
                 "random" => u64::from(random(&mut source_seed)) % window,
+                "access" => 100 + i * interval * 1000 / burst,
                 "slots" => i * interval * 1000 / burst,
                 _ => i * spread / (burst - 1).max(1),
             };

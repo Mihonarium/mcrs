@@ -290,6 +290,19 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     config.set_repeat_enabled(port.relay);
     let mut radio = Modem(port.clone(), config.radio());
     let ctx = AppContext::new(board, config, flash);
+    if port.relay && std::env::var("MCRS_ECHO_GUARD").is_ok() {
+        ctx.control.roof.guard(true);
+    }
+    if port.relay
+        && let Ok(phase) = std::env::var("MCRS_ACCESS_PHASE")
+        && (std::env::var("MCRS_HALF_ACCESS").is_err() || port.id.is_multiple_of(2))
+    {
+        // Idealized periodic refresh, retaining the node's oscillator error.
+        ctx.control
+            .roof
+            .access
+            .set(app::roof::Window::new(0, phase.parse().unwrap(), u64::MAX));
+    }
     let health = Health::default();
     let mut sensors = Board(port.clone());
     let mut battery = Board(port.clone());
@@ -348,6 +361,7 @@ fn congestion_cli_persists_and_recovers() {
         Mode::Learn,
         Mode::Adaptive,
         Mode::Redundant,
+        Mode::Backup,
         Mode::Off,
     ] {
         assert_eq!(command(&format!("set congestion {}", mode.name())), "OK");
@@ -393,4 +407,41 @@ fn active_rx_distinguishes_pending_data_and_carrier_busy() {
         block_on(radio.channel_status(30)),
         Ok(ChannelStatus::Receiving { until_ms: 30 })
     ));
+}
+
+#[test]
+fn rooftop_console_is_local_and_uses_normal_queue() {
+    use crate::app::{
+        AppContext,
+        cli::{Cli, handle_privileged_tcp_command},
+        config::AppConfig,
+    };
+    use embassy_futures::block_on;
+    let board = Board(Rc::new(Port::new(Rc::new(Cell::new(0)), 0, 7, 0)));
+    let ctx = AppContext::new(
+        board,
+        AppConfig::generated_defaults([7; 32]),
+        Flash::default(),
+    );
+    let local = |line: &str| {
+        let mut cli = Cli::new();
+        for byte in line.bytes() {
+            assert!(block_on(cli.accept_byte(byte, &ctx)).is_none());
+        }
+        block_on(cli.accept_byte(b'\r', &ctx)).unwrap().text
+    };
+    let frame =
+        "roof send 1500be3621840546ae5d478cc7190a5b3709105e4088e9beee0b55bae2bc1a20d320917b05";
+    let _ = block_on(handle_privileged_tcp_command("roof open be", &ctx));
+    assert_eq!(local(frame), "ROOF invalid");
+    assert_eq!(local("roof open be"), "ROOF ok");
+    let _ = block_on(handle_privileged_tcp_command(frame, &ctx));
+    assert_eq!(ctx.status().outbound_queue_len, 0);
+    assert_eq!(local("roof access 5000"), "ROOF invalid");
+    assert_eq!(local("roof access 700"), "ROOF ok");
+    assert_eq!(local(frame), "ROOF queued");
+    assert_eq!(ctx.status().outbound_queue_len, 1);
+    assert_eq!(local("roof off"), "ROOF ok");
+    assert!(ctx.control.roof.access.get().is_none());
+    assert_eq!(local(frame), "ROOF invalid");
 }
