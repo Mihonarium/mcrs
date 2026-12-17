@@ -7,13 +7,25 @@ pub(crate) enum Mode {
     Off,
     Guard,
     Stock,
+    Wide,
+    Surge,
+    Learn,
     Adaptive,
     Redundant,
 }
 impl Mode {
+    pub(super) fn stock_timing(self) -> bool {
+        matches!(self, Self::Stock | Self::Wide | Self::Surge | Self::Learn)
+    }
+    fn enhanced(self) -> bool {
+        matches!(self, Self::Wide | Self::Surge | Self::Learn)
+    }
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "off" => Some(Self::Off),
+            "wide" => Some(Self::Wide),
+            "surge" => Some(Self::Surge),
+            "learn" => Some(Self::Learn),
             "stock" => Some(Self::Stock),
             "guard" => Some(Self::Guard),
             "adaptive" => Some(Self::Adaptive),
@@ -24,6 +36,9 @@ impl Mode {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Wide => "wide",
+            Self::Surge => "surge",
+            Self::Learn => "learn",
             Self::Stock => "stock",
             Self::Guard => "guard",
             Self::Adaptive => "adaptive",
@@ -35,6 +50,10 @@ impl Mode {
 #[derive(Default)]
 pub(super) struct Control {
     pub mode: Cell<Mode>,
+    pub widened: Cell<u32>,
+    pub avoided: Cell<u32>,
+    pub postponed: Cell<u32>,
+    history: core::cell::RefCell<History>,
     pub retry_at: Cell<u64>,
     // Leaky bucket in milliseconds of recent activity, not a duty-cycle budget.
     pressure: Cell<u32>,
@@ -43,6 +62,139 @@ pub(super) struct Control {
     pub reserved: Cell<u32>,
     pub limited: Cell<u32>,
     discovery: Cell<[u64; 4]>,
+}
+
+// Learn from one-hop-longer copies, never use a path hint to drop a packet.
+// Limit the influence of any observation to one packet time. All entries expire.
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    signature: [u8; 8],
+    start: u64,
+    hops: u8,
+    width: u8,
+    measured: bool,
+}
+#[derive(Clone, Copy, Default)]
+struct Peer {
+    id: u32,
+    last: u64,
+    gap: u32,
+    count: u8,
+}
+#[derive(Default)]
+struct History {
+    recent: [Sample; 8],
+    peers: [Peer; 8],
+    next: usize,
+}
+impl History {
+    fn record(&mut self, sig: [u8; 8], now: u64, hops: u8, width: u8, via: u32) {
+        if let Some(sample) = self
+            .recent
+            .iter_mut()
+            .find(|s| s.width != 0 && s.signature == sig && now.saturating_sub(s.start) <= 15000)
+        {
+            let gap = now.saturating_sub(sample.start);
+            if sample.measured
+                || via == 0
+                || gap == 0
+                || gap > 5000
+                || sample.width != width
+                || hops != sample.hops + 1
+            {
+                return;
+            }
+            sample.measured = true;
+            let i = self
+                .peers
+                .iter()
+                .position(|p| p.id == via)
+                .unwrap_or_else(|| {
+                    self.peers
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| p.last)
+                        .unwrap()
+                        .0
+                });
+            let p = &mut self.peers[i];
+            if p.id != via || now.saturating_sub(p.last) > 300000 {
+                *p = Peer {
+                    id: via,
+                    last: now,
+                    gap: gap as u32,
+                    count: 1,
+                };
+            } else {
+                p.gap = (3 * p.gap + gap as u32) / 4;
+                p.count = p.count.saturating_add(1);
+                p.last = now;
+            }
+        } else {
+            self.recent[self.next] = Sample {
+                signature: sig,
+                start: now,
+                hops,
+                width,
+                measured: false,
+            };
+            self.next = (self.next + 1) % self.recent.len();
+        }
+    }
+    fn conflict(&self, now: u64, delay: u32, air: u32) -> bool {
+        self.peers.iter().any(|p| {
+            p.count >= 3
+                && now.saturating_sub(p.last) <= 300000
+                && delay < p.gap
+                && delay.saturating_add(air) > p.gap.saturating_sub(air)
+        })
+    }
+}
+impl Control {
+    pub(super) fn learn(&self, packet: &Packet, sig: [u8; 8], now: u64) {
+        if self.mode.get() != Mode::Learn {
+            return;
+        }
+        let Some(path) = packet.normal_path() else {
+            return;
+        };
+        // The local hash has already been appended.
+        let hops = path.hop_count() as u8;
+        let via = if hops < 2 {
+            0
+        } else {
+            path.hashes().nth(usize::from(hops) - 2).map_or(0, |hash| {
+                hash.iter().fold(1u32, |v, b| (v << 8) | u32::from(*b))
+            })
+        };
+        self.history
+            .borrow_mut()
+            .record(sig, now, hops, path.hash_size().size() as u8, via)
+    }
+    pub(super) fn group_delay(&self, now: u64, air: u32, random: u32) -> u32 {
+        let mode = self.mode.get();
+        let wide = mode == Mode::Wide
+            || (matches!(mode, Mode::Surge | Mode::Learn)
+                && self.observe(now, 0) > air.saturating_add(100));
+        if wide {
+            self.widened.set(self.widened.get().saturating_add(1));
+        }
+        let delay = stock_delay(if wide { air.saturating_mul(2) } else { air }, true, random);
+        if mode == Mode::Learn && self.history.borrow().conflict(now, delay, air) {
+            self.avoided.set(self.avoided.get().saturating_add(1));
+            delay.saturating_add(air.min(2500))
+        } else {
+            delay
+        }
+    }
+    pub(super) fn advert_delay(&self, now: u64, queued: usize, random: u32) -> u32 {
+        let mut delay = random % 15001;
+        if self.mode.get().enhanced() && (queued > 0 || self.observe(now, 0) >= 500) {
+            delay += 15000;
+            self.postponed.set(self.postponed.get().saturating_add(1));
+        }
+        delay
+    }
 }
 impl Control {
     pub fn enabled(&self) -> bool {
@@ -129,7 +281,7 @@ impl Class {
         ) {
             return Self::Normal;
         }
-        if mode == Mode::Stock {
+        if mode.stock_timing() {
             return Self::Stock(
                 packet
                     .normal_path()
@@ -223,4 +375,34 @@ mod tests {
         assert_eq!(delay(8100, 0), 1000);
         assert_eq!(c.delay(8100, u32::MAX, 0, u32::MAX, 0, 20), 5000);
     }
+}
+
+#[test]
+fn burst_detection_and_advert_decay() {
+    let c = Control::default();
+    c.mode.set(Mode::Surge);
+    assert_eq!(c.group_delay(0, 200, 600), 99);
+    c.observe(1, 600);
+    assert_eq!(c.group_delay(1, 200, 600), 600);
+    assert_eq!(c.advert_delay(1, 0, 1), 15001);
+    assert_eq!(c.advert_delay(5000, 0, 1), 1);
+    assert_eq!(c.group_delay(5000, 200, 600), 99);
+    assert_eq!(c.widened.get(), 1);
+}
+#[test]
+fn learn_only_from_distinct_floods_and_expire() {
+    let c = Control::default();
+    c.mode.set(Mode::Learn);
+    for i in 0..3 {
+        let mut h = c.history.borrow_mut();
+        let t = u64::from(i) * 1000;
+        h.record([i; 8], t, 1, 1, 0);
+        h.record([i; 8], t + 50, 2, 2, 11);
+        h.record([i; 8], t + 400, 2, 1, 11);
+        h.record([i; 8], t + 401, 2, 1, 11);
+        assert_eq!(h.peers[0].count, i + 1);
+    }
+    assert_eq!(c.group_delay(3000, 200, 250), 450);
+    assert_eq!(c.group_delay(303000, 200, 250), 250);
+    assert_eq!(c.avoided.get(), 1);
 }

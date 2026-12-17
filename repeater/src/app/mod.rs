@@ -102,7 +102,7 @@ const PROFILE_CONFIG: &str = "";
 const RECEIVE_BUFFER_LEN: usize = 255;
 const FORWARD_BUFFER_LEN: usize = 255;
 const INBOUND_QUEUE_CAPACITY: usize = 8;
-const OUTBOUND_QUEUE_CAPACITY: usize = 16;
+const OUTBOUND_QUEUE_CAPACITY: usize = 24;
 const SEEN_PACKET_TTL_MS: u64 = 15_000;
 const FORWARD_DELAY_JITTER_MS: u32 = 120;
 const MULTI_ACK_SPACING_MS: u32 = 300;
@@ -1335,7 +1335,7 @@ where
         .await;
     let now_ms = context.platform.now_millis();
     let next = context.outbound.select(now_ms)?;
-    let stock = context.control.mode.get() == congestion::Mode::Stock;
+    let stock = context.control.mode.get().stock_timing();
     if now_ms >= next.expires_at_ms || (next.is_forward && !repeat_enabled) {
         if now_ms >= next.expires_at_ms {
             warn!("Outbound packet: dropped, queue lifetime exceeded");
@@ -1553,7 +1553,7 @@ where
         }
         return RadioWait::OutboundDue;
     };
-    let budget_ready_ms = if context.control.mode.get() == congestion::Mode::Stock {
+    let budget_ready_ms = if context.control.mode.get().stock_timing() {
         budget_ready_ms.max(context.control.retry_at.get())
     } else {
         budget_ready_ms
@@ -1627,7 +1627,7 @@ async fn apply_repeater_rules<P: Platform, S: Storage>(
             let airtime_ms = context
                 .with_config(|config| config.radio().packet_airtime_ms(encoded.len()))
                 .await;
-            let delay_ms = if context.control.mode.get() == congestion::Mode::Stock {
+            let delay_ms = if context.control.mode.get().stock_timing() {
                 congestion::stock_delay(
                     airtime_ms,
                     packet.route_type.is_flood(),
@@ -1683,8 +1683,18 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
                 let airtime = config.radio().packet_airtime_ms(encoded_len);
                 let legacy =
                     flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
-                let delay = if config.congestion() == congestion::Mode::Stock {
-                    congestion::stock_delay(airtime, true, context.platform.random_u32())
+                let delay = if config.congestion().stock_timing() {
+                    if matches!(class, Class::Stock(_))
+                        && packet.payload.kind() != PayloadKind::Advert
+                    {
+                        let now = context.platform.now_millis();
+                        context.control.learn(&packet, signature, now);
+                        context
+                            .control
+                            .group_delay(now, airtime, context.platform.random_u32())
+                    } else {
+                        congestion::stock_delay(airtime, true, context.platform.random_u32())
+                    }
                 } else if class != Class::Normal
                     && config.congestion() != congestion::Mode::Guard
                     && !config.flood_defer()
@@ -1713,7 +1723,7 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         let airtime_ms = context
             .with_config(|config| config.radio().packet_airtime_ms(encoded_len))
             .await;
-        if context.control.mode.get() == congestion::Mode::Stock {
+        if context.control.mode.get().stock_timing() {
             congestion::stock_delay(airtime_ms, false, context.platform.random_u32())
         } else {
             forwarding_delay_ms(signature, node_hash, airtime_ms)
@@ -2195,6 +2205,17 @@ mod tests {
             is_forward: false,
             class: Class::Normal,
         }
+    }
+
+    #[test]
+    fn increased_profile_is_bounded() {
+        let q = SortedOutboundChannel::new(99);
+        for i in 0..24 {
+            q.try_send(queued(i)).unwrap();
+        }
+        assert!(q.try_send(queued(24)).is_err());
+        assert_eq!(q.len(), 24);
+        assert_eq!(SortedOutboundChannel::new(16).capacity, 16);
     }
 
     #[test]

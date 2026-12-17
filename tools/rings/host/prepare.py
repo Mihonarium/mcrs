@@ -32,8 +32,8 @@ replace(
 )
 replace(
     "app/mod.rs",
-    "let stock = context.control.mode.get() == congestion::Mode::Stock;",
-    'let stock = context.control.mode.get() == congestion::Mode::Stock && !ab("backoff");',
+    "let stock = context.control.mode.get().stock_timing();",
+    'let stock = context.control.mode.get().stock_timing() && !ab("backoff");',
 )
 replace(
     "app/mod.rs",
@@ -42,8 +42,8 @@ replace(
 )
 replace(
     "app/mod.rs",
-    "if config.congestion() == congestion::Mode::Stock {",
-    'if config.congestion() == congestion::Mode::Stock && !ab("delay") {',
+    "if config.congestion().stock_timing() {",
+    'if config.congestion().stock_timing() && !ab("delay") {',
 )
 replace(
     "app/mod.rs",

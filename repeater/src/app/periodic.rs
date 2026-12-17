@@ -149,7 +149,11 @@ async fn send_advert<P: Platform, S: Storage>(
     let queued = if context.control.enabled() {
         // Preserve the configured cadence. Randomize actual emission independently
         // after each timer, including after a common power restoration.
-        let jitter = context.platform.random_u32() % 15_001;
+        let jitter = context.control.advert_delay(
+            context.platform.now_millis(),
+            context.outbound.len(),
+            context.platform.random_u32(),
+        );
         context.enqueue_outbound_item(packet, jitter, None, None, super::Class::Flood)
     } else {
         context.enqueue_outbound(packet)

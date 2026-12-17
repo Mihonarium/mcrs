@@ -127,7 +127,11 @@ impl Platform for Board {
         "virtual"
     }
     fn memory_profile(&self) -> MemoryProfile {
-        MemoryProfile::new(64 * 1024, 8, 16, 64, 256)
+        if std::env::var("MCRS_AUDIENCE").as_deref() == Ok("1") {
+            MemoryProfile::new(72 * 1024, 8, 24, 64, 256)
+        } else {
+            MemoryProfile::new(64 * 1024, 8, 16, 64, 256)
+        }
     }
     fn identity_seed(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -339,6 +343,9 @@ fn congestion_cli_persists_and_recovers() {
     for mode in [
         Mode::Guard,
         Mode::Stock,
+        Mode::Wide,
+        Mode::Surge,
+        Mode::Learn,
         Mode::Adaptive,
         Mode::Redundant,
         Mode::Off,

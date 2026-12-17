@@ -1278,6 +1278,12 @@ async fn handle_get_command<P: Platform, S: Storage>(
                 .await
         }
         "congestion" => format!("> {}", context.control.mode.get().name()),
+        "congestion.timing" => format!(
+            "> widened={} shifted={} adverts_delayed={}",
+            context.control.widened.get(),
+            context.control.avoided.get(),
+            context.control.postponed.get()
+        ),
         "congestion.stats" => format!(
             "> suppressed={} reserved={} discovery_limited={}",
             context.control.suppressed.get(),

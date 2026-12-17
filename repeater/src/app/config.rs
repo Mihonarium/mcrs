@@ -3052,6 +3052,9 @@ mod tests {
         for mode in [
             Mode::Guard,
             Mode::Stock,
+            Mode::Wide,
+            Mode::Surge,
+            Mode::Learn,
             Mode::Adaptive,
             Mode::Redundant,
             Mode::Off,

@@ -122,6 +122,7 @@ struct Mesh {
     cut: Option<usize>,
     air: Option<air::Air>,
     trace: bool,
+    audience: bool,
     stats: Stats,
 }
 const HOUR: u64 = 3_600_000;
@@ -221,6 +222,7 @@ impl Mesh {
             cut: None,
             air: None,
             trace: false,
+            audience: false,
             stats: Stats::default(),
         };
         for i in 0..count {
@@ -266,6 +268,9 @@ impl Mesh {
                 )
                 .is_none()
         );
+        if self.audience {
+            std::println!("origin {} {} {}", seq, src, self.time.get());
+        }
         self.stats.sent += 1;
         let n = &self.nodes[src];
         if n.task.is_some() {
@@ -350,6 +355,11 @@ impl Mesh {
                     p.rx.borrow_mut()
                         .push_back((f.frame.data.clone(), rssi, snr));
                     self.stats.copies += 1;
+                }
+                if self.audience
+                    && let Some(id) = probe_id(&f.frame.data)
+                {
+                    std::println!("arrival {} {} {}", id, i, now);
                 }
                 if let Some(id) = probe_id(&f.frame.data)
                     && let Some(item) = self.probes.get_mut(&id)

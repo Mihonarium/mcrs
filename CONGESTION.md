@@ -81,3 +81,22 @@ periodic, reactive and forwarded traffic. [Trickle](https://www.rfc-editor.org/r
 and [Tseng et al.](https://static.aminer.org/pdf/PDF/001/082/394/adaptive_approaches_to_relieving_broadcast_storms_in_a_wireless_multihop.pdf)
 motivate listening before retransmission and counting redundant receptions.
 The thresholds here are experimental. This does not implement Trickle.
+
+## Additional timing experiments
+
+Use one of the following modes on a test relay. Each includes stock-style
+scheduling and adds 15 seconds to automatic advert jitter when busy or
+queued. Inspect `get congestion.timing` for delay counters. Restore with
+`set congestion off`. No wire-format changes are required.
+
+* `set congestion wide` doubles the randomized group flood window from
+  about 2.5 to 5 packet times.
+* `set congestion surge` widens it only when recent activity exceeds
+  one packet time plus 100 ms.
+* `set congestion learn` also shifts predicted overlaps by up to one packet
+  time (at most 2.5 seconds) using a bounded history of overheard forwards.
+  Short path hashes can collide. Timing hints never authorize dropping traffic.
+
+The nRF52840 build now uses a 24-entry TX queue and 72 KiB heap in all modes.
+See [coverage experiments and companion usage](COVERAGE.md) for tradeoffs
+and a way to measure whether neighboring relays cover different homes.

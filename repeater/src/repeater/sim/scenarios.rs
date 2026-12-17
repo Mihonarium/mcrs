@@ -249,6 +249,7 @@ fn report() {
             }
         },
     );
+    m.audience = env::var("MCRS_AUDIENCE").as_deref() == Ok("1");
     m.trace = env::var("MCRS_TRACE").as_deref() == Ok("1");
     if let Ok(parameters) = env::var("MCRS_RF") {
         let values: Vec<i16> = parameters

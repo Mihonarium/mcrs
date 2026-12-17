@@ -144,7 +144,7 @@ def main():
         p.add_argument("--" + name.replace("_", "-"), type=int, help=desc)
     p.add_argument(
         "--policy",
-        choices=["off", "guard", "stock", "adaptive"],
+        choices=["off", "guard", "stock", "wide", "surge", "learn", "adaptive"],
         default="off",
         help="baseline mode for all boards",
     )

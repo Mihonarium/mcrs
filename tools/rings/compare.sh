@@ -25,7 +25,10 @@ exe=$(python3 -c 'import json,sys
 [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
 print(path)' < "$work/build.jsonl")
 cd "$root"
-if [[ ${1:-} == matrix ]]; then
+if [[ ${1:-} == coverage ]]; then
+    shift
+    python3 tools/coverage/sweep.py "$exe" "$@"
+elif [[ ${1:-} == matrix ]]; then
     bash tools/rings/matrix.sh "$exe" "${2:?new output directory}"
 else
     python3 tools/rings/run.py "$exe" "$@"
