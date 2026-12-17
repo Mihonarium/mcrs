@@ -4,7 +4,7 @@ use std::{env, println};
 fn inject(m: &mut Mesh, id: usize, bytes: Vec<u8>) {
     assert!(m.nodes[id].port.listening.get());
     let p = &m.nodes[id].port;
-    p.rx.borrow_mut().push_back(bytes);
+    p.rx.borrow_mut().push_back((bytes, -92, 24));
     p.due.set(m.time.get());
     m.advance(m.time.get());
 }
@@ -147,8 +147,16 @@ fn topology(m: &mut Mesh, edges: &str) {
         }
         let mut ids = line
             .split_whitespace()
-            .map(|x| x.parse::<usize>().expect("numeric node ID"));
-        let (a, b) = (ids.next().unwrap(), ids.next().unwrap());
+            .map(|x| x.parse::<i32>().expect("integer link column"));
+        let (a, b) = (ids.next().unwrap() as usize, ids.next().unwrap() as usize);
+        if let Some(power) = ids.next() {
+            let air = m.air.as_mut().expect("RSSI columns require capture mode");
+            let reverse = ids.next().unwrap_or(power);
+            for (i, j, dbm) in [(a, b, power), (b, a, reverse)] {
+                assert!((-160..=0).contains(&dbm));
+                air.means.insert((i, j), f64::from(dbm));
+            }
+        }
         assert!(
             ids.next().is_none() && a != b && a < m.nodes.len() && b < m.nodes.len(),
             "invalid edge: {line}"
@@ -226,6 +234,29 @@ fn report() {
         relays.as_deref(),
     );
     m.trace = env::var("MCRS_TRACE").as_deref() == Ok("1");
+    if let Ok(parameters) = env::var("MCRS_RF") {
+        let values: Vec<i16> = parameters
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let [noise, acquire, hold, shadow, fade, fec, ppm]: [i16; 7] = values.try_into().unwrap();
+        let mut rf = air::Air::new(
+            seed,
+            count,
+            crate::app::config::AppConfig::generated_defaults([7; 32]).radio(),
+        );
+        rf.noise = noise;
+        rf.acquire = acquire.into();
+        rf.hold = hold.into();
+        rf.shadow = shadow.into();
+        rf.fade = fade.into();
+        rf.fec = fec as u64;
+        rf.ppm = ppm.into();
+        for n in &m.nodes {
+            n.port.noise.set(noise)
+        }
+        m.air = Some(rf);
+    }
     if let Some(path) = env::var_os("MCRS_EDGES") {
         topology(&mut m, &std::fs::read_to_string(path).unwrap())
     }
@@ -307,6 +338,11 @@ fn report() {
     )).collect::<Vec<_>>().join(",");
     let mut s = m.into_stats();
     s.latencies.sort_unstable();
+    let c = &s.rf;
+    println!(
+        r#"MCRS_RF {{"weak":{},"offset":{},"preamble":{},"payload":{},"half_duplex":{},"captured":{},"corrected":{}}}"#,
+        c.weak, c.offset, c.preamble, c.payload, c.half, c.captured, c.corrected
+    );
     println!(
         r#"MCRS_REPORT {{"sent":{},"delivered":{},"delivery_pct":{:.3},"p50_ms":{},"p95_ms":{},"after_heal_ms":{},"tx":{},"collided_rx":{},"lost_rx":{},"duplicates":{},"errors":{},"broken_rx":{},"injected_copies":{},"source_drops":{},"peak_queue":{},"restarts":{},"power_cuts":{},"boards":[{}]}}"#,
         s.sent,
@@ -422,4 +458,53 @@ fn endpoint_still_sends_but_does_not_relay() {
     mesh.send(1, 2, 2);
     mesh.advance(9000);
     assert_eq!(mesh.stats.delivered, 1);
+}
+
+#[test]
+fn asymmetric_link_levels_reach_the_driver_and_survive_reset() {
+    let mut m = Mesh::new(2, 2, 1, 0);
+    let mut rf = air::Air::new(
+        1,
+        2,
+        crate::app::config::AppConfig::generated_defaults([7; 32]).radio(),
+    );
+    rf.fade = 0.;
+    m.air = Some(rf);
+    topology(&mut m, "0 1 -140 -80");
+    m.send(0, 1, 1);
+    m.advance(2000);
+    assert_eq!(m.stats.rf.weak, 1);
+    m.reset(0, false);
+    m.send(1, 0, 2);
+    m.advance(4000);
+    assert_eq!(m.stats.delivered, 1);
+    assert!(m.nodes[0].port.first_probe.borrow().is_some());
+}
+
+#[test]
+fn capture_mesh_reproduces_and_clears_inflight_state() {
+    fn run(seed: u64) -> Stats {
+        let mut m = Mesh::new(6, 6, seed, 30);
+        m.air = Some(air::Air::new(
+            seed,
+            6,
+            crate::app::config::AppConfig::generated_defaults([7; 32]).radio(),
+        ));
+        m.link(0, 5);
+        m.text_bytes = 48;
+        m.send(0, 3, 1);
+        m.advance(100);
+        m.partition(Some(3));
+        m.reset(0, false);
+        m.advance(1000);
+        assert_eq!(m.stats.delivered, 0);
+        m.partition(None);
+        for seq in 2..12 {
+            m.send(0, 3, seq);
+            m.advance(m.time.get() + 9000);
+        }
+        m.into_stats()
+    }
+    assert_eq!(run(42), run(42));
+    assert_ne!(run(42), run(15));
 }

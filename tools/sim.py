@@ -125,7 +125,26 @@ def main():
         type=int,
         help="only these IDs repeat traffic (default all)",
     )
+    p.add_argument(
+        "--radio",
+        choices=["strict", "capture"],
+        default="strict",
+        help="overlap rule or experimental receiver",
+    )
+    rf_args = {
+        "noise_dbm": (-115, -160, -40, "receiver noise floor in dBm"),
+        "acquire_db": (6, 1, 30, "SIR required for preamble acquisition"),
+        "hold_db": (1, -12, 30, "SIR required after synchronization"),
+        "shadow_db": (4, 0, 30, "standard deviation of static link level"),
+        "fade_db": (2, 0, 30, "standard deviation of packet fading"),
+        "fec_symbols": (0, 0, 1, "damaged payload symbols tolerated per block"),
+        "osc_ppm": (0, 0, 100, "maximum absolute RF oscillator error in ppm"),
+    }
+    for name, (_, _, _, desc) in rf_args.items():
+        p.add_argument("--" + name.replace("_", "-"), type=int, help=desc)
     a = vars(p.parse_args())
+    if a["radio"] == "strict" and any(a[k] is not None for k in rf_args):
+        p.error("RF parameters require --radio capture")
     preset = a.pop("scenario")
     edges = a.pop("edges")
     opts = {
@@ -181,8 +200,17 @@ def main():
     if any(i < 0 or i >= n for i in opts["defer"]):
         p.error("deferred relay IDs must be in range")
     env = os.environ.copy()
+    env.pop("MCRS_RF", None)
+    if opts["radio"] == "capture":
+        for name, (default, lo, hi, _) in rf_args.items():
+            opts.setdefault(name, default)
+            if not lo <= opts[name] <= hi:
+                p.error(f"{name} must be in [{lo}, {hi}]")
+        if opts["hold_db"] > opts["acquire_db"]:
+            p.error("hold-db cannot exceed acquire-db")
+        env["MCRS_RF"] = " ".join(str(opts[k]) for k in rf_args)
     env.pop("MCRS_RELAYS", None)
-    if opts["relays"] is not None:
+    if opts.get("relays") is not None:
         if any(i < 0 or i >= n for i in opts["relays"]):
             p.error("relay IDs must be in range")
         if not set(opts["defer"]).issubset(opts["relays"]):
@@ -249,6 +277,23 @@ def main():
             if row.startswith("MCRS_TX ")
             for seq, sender, start, end in [map(int, row.split()[1:])]
         ]
+    if opts["radio"] == "capture":
+        (rf,) = [row for row in proc.stdout.splitlines() if row.startswith("MCRS_RF ")]
+        report["rf"] = json.loads(rf.removeprefix("MCRS_RF "))
+        if opts["trace"]:
+            report["receptions"] = []
+            for row in proc.stdout.splitlines():
+                if row.startswith("MCRS_RX "):
+                    _, tx, rx, t, dbm, outcome = row.split()
+                    report["receptions"].append(
+                        {
+                            "sender": int(tx),
+                            "receiver": int(rx),
+                            "end_ms": int(t),
+                            "dbm": float(dbm),
+                            "outcome": outcome,
+                        }
+                    )
     report.update(scenario=preset, settings=opts)
     print(json.dumps(report, indent=2))
     return 0

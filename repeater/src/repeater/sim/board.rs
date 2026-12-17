@@ -37,7 +37,8 @@ pub(super) struct Port {
     pub now: Rc<Cell<u64>>,
     pub due: Cell<u64>,
     pub first_probe: RefCell<Option<Vec<u8>>>,
-    pub rx: RefCell<VecDeque<Vec<u8>>>,
+    pub rx: RefCell<VecDeque<(Vec<u8>, i16, i16)>>,
+    pub noise: Cell<i16>,
     pub outbound: RefCell<VecDeque<Vec<u8>>>,
     pub tx: RefCell<Vec<Frame>>,
     pub listening: Cell<bool>,
@@ -61,6 +62,7 @@ impl Port {
             first_probe: RefCell::default(),
             due: Cell::new(0),
             rx: RefCell::default(),
+            noise: Cell::new(-115),
             outbound: RefCell::default(),
             tx: RefCell::default(),
             listening: Cell::default(),
@@ -192,7 +194,7 @@ impl Radio for Modem {
         buf: &mut [u8],
         _: u64,
     ) -> Result<Option<ReceivedPacket>, ()> {
-        let Some(data) = self.0.rx.borrow_mut().pop_front() else {
+        let Some((data, rssi, snr_quarters)) = self.0.rx.borrow_mut().pop_front() else {
             return Ok(None);
         };
         let len = data.len();
@@ -202,8 +204,8 @@ impl Radio for Modem {
         buf.get_mut(..len).ok_or(())?.copy_from_slice(&data);
         Ok(Some(ReceivedPacket {
             len,
-            rssi: -92,
-            snr_quarters: 24,
+            rssi,
+            snr_quarters,
         }))
     }
     async fn channel_status(&mut self, _: u64) -> Result<ChannelStatus, ()> {
@@ -214,7 +216,7 @@ impl Radio for Modem {
         })
     }
     async fn sample_noise_floor(&mut self) -> Option<i16> {
-        (!self.0.busy.get()).then_some(-115)
+        (!self.0.busy.get()).then_some(self.0.noise.get())
     }
     async fn transmit(&mut self, payload: &[u8]) -> Result<(), ()> {
         let p = &self.0;

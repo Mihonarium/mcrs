@@ -6,7 +6,7 @@ the locked dependencies available on the first build.
 
 ```sh
 cargo test --locked -p mcrs-repeater --lib repeater::sim
-python3 tools/sim.py faults
+python3 tools/sim.py faults --radio capture
 python3 tools/sim.py peak --seed 3 --spread-ms 1900 > peak.json
 python3 tools/sim.py year
 python3 tools/sim.py --help
@@ -66,13 +66,94 @@ They do not establish resistance to arbitrary hostile traffic.
   Application decryption, phone delivery and client retries are outside the model.
 - Reception counters count individual receivers, including background traffic.
   A single broadcast can produce many collisions. The channel uses packet
-  airtime and half-duplex radios. Overlaps at a receiver lose both frames.
-  This can penalize equal-length parallel routes. There is no signal capture,
-  terrain, link budget or measured interference model.
+  airtime and half-duplex radios. The default strict mode drops overlapping frames. Experimental capture
+  mode models signal levels and synchronization. Neither models terrain.
 - Energy estimates assume 48 Wh capacity, 50 mW idle, another 350 mW during
   transmission, zero drain while off, and fixed solar input from 10 to 14
   local hours. Empty batteries restart at 10%. Calibrate before using these
   estimates for sizing. No preset predicts field reliability.
+
+## Receiver models
+
+Keep `--radio strict` (default) for the original regression results. Add
+`--radio capture` to use the experimental receiver. The simulator changes
+reception during the run, so a rescued packet can itself cause more forwards.
+The firmware and transmitted format are unchanged.
+
+The graph accepts two optional signal levels per line in capture mode.
+For example, `0 1 -89 -92` means a mean of −89 dBm at node 1 from node 0
+and −92 dBm in reverse. One level applies both ways. Use one row per pair.
+Include weak interfering paths as well as reliable ones. Missing edges imply
+complete isolation. Use measured levels where possible and avoid adding
+synthetic variation twice.
+
+```sh
+python3 tools/sim.py line --edges ring.txt --nodes 6 --width 6 --target 3 \
+  --burst 6 --spread-ms 45000 --text-bytes 48 --interval 60 --seconds 1800 \
+  --loss 20 --ppm 30 --seed 0 --radio capture --defer 4 5
+python3 tools/sim.py peak --radio capture --hold-db 3 --spread-ms 1900
+```
+
+### Receiver assumptions
+
+Each receiver has one demodulator. Received powers of competing frames
+are summed in linear units. Even failed packets continue to interfere.
+A candidate needs six contiguous usable symbol durations within the programmed
+preamble and sufficient signal through synchronization. A stronger packet
+can displace it during synchronization. Afterward the radio remains occupied
+until the frame ends, even when its payload fails. A second packet with
+enough remaining preamble can still be acquired. Airtime comes from the
+firmware radio profile. Event boundaries are quantized to milliseconds.
+
+| Option | Default | Effect |
+| --- | ---: | --- |
+| `--shadow-db` | 4 | Standard deviation in dB of reciprocal static link variation around −92 dBm for links without explicit levels |
+| `--fade-db` | 2 | Independent per-packet, per-direction standard deviation in dB |
+| `--noise-dbm` | −115 | Receiver noise floor, with a separate sensitivity gate of −10 dB SNR at SF8, adjusted by −2.5 dB per additional spreading factor |
+| `--acquire-db` | 6 | Required signal to aggregate interference ratio during acquisition |
+| `--hold-db` | 1 | Required ratio in dB after synchronization |
+| `--fec-symbols` | 0 | Set to 1 to tolerate one impaired symbol per payload block of coding-rate denominator length. The first eight symbols after synchronization get no allowance |
+| `--osc-ppm` | 0 | Uniform oscillator offset bound per node. Relative error above a quarter bandwidth fails reception. Independent of clock drift from `--ppm` |
+
+The two dB variations are Gaussian. Set both to zero for deterministic
+link levels. The separate `--loss` gate still applies after decoding. Use
+`--loss 0` to isolate receiver behavior. The RF counters precede random
+loss, damage and duplicate injection. The received SNR reported to the
+firmware uses the noise floor only. Carrier sensing uses a sensitivity
+threshold. No actual chirps, decoder, real oscillator tracking, adjacent
+channels or multipath are simulated. The erasure option approximates error
+correction. It cannot reproduce bit-level decoder behavior.
+
+Use `--trace` for short examples. Match `receptions` to transmissions by
+sender and end time. Reception rows include background packets. `rf.captured`
+counts successfully decoded receptions with any overlap. `rf.corrected`
+can be a subset. Failures distinguish weak signal, oscillator offset, missed
+synchronization, data loss and half-duplex conflict. Resets and partitions
+can remove in-flight receptions before accounting.
+
+The timing distinction was informed by [Haxhibeqiri et al.](https://doi.org/10.3390/s17061193)
+and [Pham and Ehsan](https://pmc.ncbi.nlm.nih.gov/articles/PMC7865706/).
+The thresholds are modeling assumptions or approximations.
+There is no calibration against Solar P1 hardware.
+
+### Sensitivity check
+
+For the command above, pool seeds 0–9 with and without `--defer 4 5`.
+Each column covers 1,800 radio probes. All other capture settings use
+the defaults. These are sensitivity runs on one layout.
+
+| Model | Ordinary timing | Deferred relays 4 and 5 |
+| --- | ---: | ---: |
+| Strict | 142 | 1,789 |
+| Capture, 0 dB hold | 870 | 1,794 |
+| Capture, 1 dB hold | 790 | 1,790 |
+| Capture, 3 dB hold | 593 | 1,789 |
+| Capture, 6 dB hold | 388 | 1,787 |
+
+With perfectly equal levels and no variation, moving the hold requirement
+from 0 to 1 dB changes ordinary delivery from 84.0% to 7.9%. Equal-power
+results are unusually sensitive to threshold choice. Compare several
+settings and layouts before drawing a deployment inference.
 
 ## Stock MeshCore smoke test
 
@@ -110,7 +191,7 @@ source and target pairs. It leaves much of the grid without relay coverage.
 
 ### Sample results
 
-Each row pools seeds 0–9 for the six-home example, 48-byte synthetic bodies,
+Each strict-mode row pools seeds 0–9 for the six-home example, 48-byte synthetic bodies,
 2% loss, 30 ppm drift bound and 1,800 total probes. With six sends in a batch,
 the gap is one fifth of `--spread-ms`. The next batch starts after 60 seconds.
 

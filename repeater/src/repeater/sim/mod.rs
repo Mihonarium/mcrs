@@ -1,5 +1,6 @@
 //! Host-only event simulation. No transport, sockets, hardware or production keys.
 extern crate std;
+mod air;
 mod board;
 mod scenarios;
 use self::std::{
@@ -89,6 +90,7 @@ struct Probe {
 }
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Stats {
+    rf: air::Counts,
     sent: u64,
     delivered: u64,
     tx: u64,
@@ -118,6 +120,7 @@ struct Mesh {
     duplicate: u32,
     loss_per_mille: u32,
     cut: Option<usize>,
+    air: Option<air::Air>,
     trace: bool,
     stats: Stats,
 }
@@ -199,6 +202,7 @@ impl Mesh {
             duplicate: 0,
             loss_per_mille: 0,
             cut: None,
+            air: None,
             trace: false,
             stats: Stats::default(),
         };
@@ -223,6 +227,9 @@ impl Mesh {
     fn partition(&mut self, cut: Option<usize>) {
         self.cut = cut;
         if let Some(k) = cut {
+            if let Some(rf) = &mut self.air {
+                rf.split(k)
+            }
             for f in &mut self.flights {
                 f.targets.retain(|&b| (f.frame.from < k) == (b < k));
             }
@@ -269,6 +276,9 @@ impl Mesh {
         }
     }
     fn reset(&mut self, id: usize, off: bool) {
+        if let Some(rf) = &mut self.air {
+            rf.reset(id)
+        }
         self.flights.retain(|f| f.frame.from != id);
         for f in &mut self.flights {
             f.targets.retain(|&i| i != id)
@@ -298,7 +308,11 @@ impl Mesh {
                 pending.push(f);
                 continue;
             }
-            for i in f.targets {
+            let decoded = match &mut self.air {
+                Some(rf) => rf.finish(f.frame.from, &mut self.stats, self.trace, now),
+                None => f.targets.into_iter().map(|i| (i, -92, 24)).collect(),
+            };
+            for (i, rssi, snr) in decoded {
                 if random(&mut self.seed) % 1000 < self.loss_per_mille {
                     self.stats.lost += 1;
                     continue;
@@ -308,13 +322,16 @@ impl Mesh {
                 // Local driver faults occur after RF loss. Never send broken
                 // test inputs into the C++ compatibility check.
                 if self.damage > 0 && random(&mut self.fault_seed) % 1000 < self.damage {
-                    p.rx.borrow_mut().push_back(f.frame.data[..1].into());
+                    p.rx.borrow_mut()
+                        .push_back((f.frame.data[..1].into(), rssi, snr));
                     self.stats.broken += 1;
                     continue;
                 }
-                p.rx.borrow_mut().push_back(f.frame.data.clone());
+                p.rx.borrow_mut()
+                    .push_back((f.frame.data.clone(), rssi, snr));
                 if self.duplicate > 0 && random(&mut self.fault_seed) % 1000 < self.duplicate {
-                    p.rx.borrow_mut().push_back(f.frame.data.clone());
+                    p.rx.borrow_mut()
+                        .push_back((f.frame.data.clone(), rssi, snr));
                     self.stats.copies += 1;
                 }
                 if let Some(id) = probe_id(&f.frame.data)
@@ -334,24 +351,26 @@ impl Mesh {
     // occupies the channel until it ends. Half-duplex transmitters cannot hear.
     fn launch(&mut self, frames: Vec<Frame>) {
         let mut active = vec![0usize; self.nodes.len()];
-        for from in self
-            .flights
-            .iter()
-            .map(|f| f.frame.from)
-            .chain(frames.iter().map(|f| f.from))
-        {
-            for &i in &self.nodes[from].peers {
-                if self.connected(from, i) {
-                    active[i] += 1
+        if self.air.is_none() {
+            for from in self
+                .flights
+                .iter()
+                .map(|f| f.frame.from)
+                .chain(frames.iter().map(|f| f.from))
+            {
+                for &i in &self.nodes[from].peers {
+                    if self.connected(from, i) {
+                        active[i] += 1
+                    }
                 }
             }
-        }
-        for f in &mut self.flights {
-            f.targets.retain(|&i| {
-                let ok = active[i] == 1 && self.nodes[i].port.listening.get();
-                self.stats.collisions += u64::from(!ok);
-                ok
-            });
+            for f in &mut self.flights {
+                f.targets.retain(|&i| {
+                    let ok = active[i] == 1 && self.nodes[i].port.listening.get();
+                    self.stats.collisions += u64::from(!ok);
+                    ok
+                });
+            }
         }
         for frame in frames {
             self.stats.tx += 1;
@@ -371,11 +390,15 @@ impl Mesh {
                 if !self.connected(frame.from, i) || self.nodes[i].task.is_none() {
                     continue;
                 }
-                if active[i] != 1 || !self.nodes[i].port.listening.get() {
+                if self.air.is_none() && (active[i] != 1 || !self.nodes[i].port.listening.get()) {
                     self.stats.collisions += 1;
                 } else {
                     targets.push(i)
                 }
+            }
+            if let Some(rf) = &mut self.air {
+                rf.begin(frame.from, &targets, self.time.get());
+                targets.clear();
             }
             self.flights.push(Flight { frame, targets });
         }
@@ -388,10 +411,15 @@ impl Mesh {
             if node.port.due.get() > now {
                 continue;
             }
-            let busy = self.flights.iter().any(|f| {
-                node.peers.contains(&f.frame.from)
-                    && self.cut.is_none_or(|k| (i < k) == (f.frame.from < k))
-            });
+            let busy = self.air.as_ref().map_or_else(
+                || {
+                    self.flights.iter().any(|f| {
+                        node.peers.contains(&f.frame.from)
+                            && self.cut.is_none_or(|k| (i < k) == (f.frame.from < k))
+                    })
+                },
+                |rf| rf.busy(i),
+            );
             node.port.busy.set(busy);
             starts.extend(node.poll());
             self.stats.peak_queue = self.stats.peak_queue.max(node.port.queued.get());
@@ -445,6 +473,9 @@ impl Mesh {
                 } else if n.task.is_none() && solar > 0 {
                     next = next.min(t + (CAPACITY / 10 - n.charge).div_ceil(solar));
                 }
+            }
+            if let Some(rf) = &mut self.air {
+                rf.step(&self.nodes, t, next)
             }
             let dt = next - t;
             let mut changes = Vec::new();
