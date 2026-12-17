@@ -1277,6 +1277,13 @@ async fn handle_get_command<P: Platform, S: Storage>(
                 .with_config(|config| format!("> {}", u8::from(config.multi_acks())))
                 .await
         }
+        "congestion" => format!("> {}", context.control.mode.get().name()),
+        "congestion.stats" => format!(
+            "> suppressed={} reserved={} discovery_limited={}",
+            context.control.suppressed.get(),
+            context.control.reserved.get(),
+            context.control.limited.get()
+        ),
         "flood.defer" => {
             context
                 .with_config(|config| format!("> {}", u8::from(config.flood_defer())))
@@ -1730,6 +1737,22 @@ async fn handle_set_command<P: Platform, S: Storage>(
         return match context
             .update_config(|config| {
                 config.set_multi_acks(enabled);
+                Ok(())
+            })
+            .await
+        {
+            Ok(()) => String::from("OK"),
+            Err(error) => format!("Error: {}", error),
+        };
+    }
+
+    if let Some(value) = config.strip_prefix("congestion ").map(str::trim) {
+        let Some(mode) = super::congestion::Mode::parse(value) else {
+            return String::from("Error, expected off, guard, adaptive or redundant");
+        };
+        return match context
+            .update_config(|config| {
+                config.set_congestion(mode);
                 Ok(())
             })
             .await

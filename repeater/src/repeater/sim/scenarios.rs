@@ -225,13 +225,29 @@ fn report() {
             .map(|v| v.parse().unwrap())
             .collect::<Vec<usize>>()
     });
-    let mut m = Mesh::with_roles(
+    use crate::app::congestion::Mode;
+    let policy = env::var("MCRS_POLICY")
+        .ok()
+        .map(|s| Mode::parse(&s).unwrap());
+    let secondary: Vec<usize> = env::var("MCRS_SECONDARY")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let mut m = Mesh::configured(
         count,
         width as usize,
         seed,
         ppm as i64,
         &deferred,
         relays.as_deref(),
+        |id| {
+            if secondary.contains(&id) {
+                Some(Mode::Redundant)
+            } else {
+                policy
+            }
+        },
     );
     m.trace = env::var("MCRS_TRACE").as_deref() == Ok("1");
     if let Ok(parameters) = env::var("MCRS_RF") {
@@ -276,9 +292,15 @@ fn report() {
     }
     let mut events = BTreeMap::<u64, Events>::new();
     let end = seconds * 1000;
+    let schedule = env::var("MCRS_SCHEDULE").unwrap_or_default();
+    let mut source_seed = seed ^ 0xae71c5506319;
     for t in (0..end).step_by(interval as usize * 1000) {
         for i in 0..burst {
-            let at = t + i * spread / (burst - 1).max(1);
+            let at = t + match schedule.as_str() {
+                "random" => u64::from(random(&mut source_seed)) % (interval * 1000),
+                "slots" => i * interval * 1000 / burst,
+                _ => i * spread / (burst - 1).max(1),
+            };
             if at < end {
                 events.entry(at).or_default().send.push(i)
             }
@@ -320,7 +342,13 @@ fn report() {
             m.send((src + i) as usize % count, (dst + i) as usize % count, seq);
         }
     }
-    m.advance(end);
+    let drain = env::var("MCRS_DRAIN")
+        .ok()
+        .map(|s| s.parse::<u64>().unwrap())
+        .unwrap_or(0);
+    m.advance(end + drain);
+    let suppressed: u64 = m.nodes.iter().map(|n| n.port.suppressed.get()).sum();
+    let reserved: u64 = m.nodes.iter().map(|n| n.port.reserved.get()).sum();
     let mut recovery = String::from("null");
     if partition != 0
         && let Some(t) = m
@@ -344,7 +372,7 @@ fn report() {
         c.weak, c.offset, c.preamble, c.payload, c.half, c.captured, c.corrected
     );
     println!(
-        r#"MCRS_REPORT {{"sent":{},"delivered":{},"delivery_pct":{:.3},"p50_ms":{},"p95_ms":{},"after_heal_ms":{},"tx":{},"collided_rx":{},"lost_rx":{},"duplicates":{},"errors":{},"broken_rx":{},"injected_copies":{},"source_drops":{},"peak_queue":{},"restarts":{},"power_cuts":{},"boards":[{}]}}"#,
+        r#"MCRS_REPORT {{"suppressed":{suppressed},"reserved":{reserved},"sent":{},"delivered":{},"delivery_pct":{:.3},"p50_ms":{},"p95_ms":{},"after_heal_ms":{},"tx":{},"collided_rx":{},"lost_rx":{},"duplicates":{},"errors":{},"broken_rx":{},"injected_copies":{},"source_drops":{},"peak_queue":{},"restarts":{},"power_cuts":{},"boards":[{}]}}"#,
         s.sent,
         s.delivered,
         100.0 * s.delivered as f64 / s.sent as f64,
@@ -368,23 +396,48 @@ fn report() {
 
 #[test]
 fn stock_endpoints() {
-    let mut mesh = Mesh::new(4, 4, 17, 0);
+    use crate::app::congestion::Mode;
     let dir = env::var_os("MCRS_CODEC_DIR").map(std::path::PathBuf::from);
-    let mut frame = Packet::decode(&probe(42)).unwrap();
-    frame.path = RoutePath::Normal(Path::new(mcrs_protocol::HashSize::Two, Vec::new()).unwrap());
-    let bytes = frame.encode().unwrap();
-    if let Some(ref dir) = dir {
-        assert_eq!(std::fs::read(dir.join("in")).unwrap(), bytes);
-    }
-    mesh.nodes[0].port.outbound.borrow_mut().push_back(bytes);
-    mesh.nodes[0].port.due.set(0);
-    mesh.advance(6000);
-    let rx = mesh.nodes[3].port.first_probe.take().expect("two relays");
-    let decoded = Packet::decode(&rx).unwrap();
-    assert_eq!(decoded.payload, frame.payload);
-    assert_eq!(decoded.normal_path().unwrap().hop_count(), 2);
-    if let Some(dir) = dir {
-        std::fs::write(dir.join("out"), rx).unwrap()
+    for kind in ["ack", "group"] {
+        for width in 1..=3 {
+            let mut frame = Packet::decode(&probe(42)).unwrap();
+            if kind == "group" {
+                let mut ciphertext = vec![0; 48];
+                ciphertext[0] = 42;
+                frame.payload = Payload::GroupText(mcrs_protocol::GroupEncryptedPayload {
+                    channel_hash: 0,
+                    mac: [0; 2],
+                    ciphertext,
+                });
+            }
+            frame.path = RoutePath::Normal(
+                Path::new(mcrs_protocol::HashSize::new(width).unwrap(), Vec::new()).unwrap(),
+            );
+            let bytes = frame.encode().unwrap();
+            if let Some(ref dir) = dir {
+                assert_eq!(
+                    std::fs::read(dir.join(format!("{kind}-{width}.in"))).unwrap(),
+                    bytes
+                );
+            }
+            let mut mesh = Mesh::configured(4, 4, 17, 0, &[], None, |i| {
+                Some(match i {
+                    1 => Mode::Adaptive,
+                    2 => Mode::Redundant,
+                    _ => Mode::Off,
+                })
+            });
+            mesh.nodes[0].port.outbound.borrow_mut().push_back(bytes);
+            mesh.nodes[0].port.due.set(0);
+            mesh.advance(10000);
+            let rx = mesh.nodes[3].port.first_probe.take().expect("two relays");
+            let decoded = Packet::decode(&rx).unwrap();
+            assert_eq!(decoded.payload, frame.payload);
+            assert_eq!(decoded.normal_path().unwrap().hop_count(), 2);
+            if let Some(ref dir) = dir {
+                std::fs::write(dir.join(format!("{kind}-{width}.out")), rx).unwrap();
+            }
+        }
     }
 }
 
@@ -507,4 +560,105 @@ fn capture_mesh_reproduces_and_clears_inflight_state() {
     }
     assert_eq!(run(42), run(42));
     assert_ne!(run(42), run(15));
+}
+
+fn group_probe(seq: u8, hashes: &[u8]) -> Vec<u8> {
+    Packet {
+        route_type: RouteType::Flood,
+        transport_codes: None,
+        path: RoutePath::Normal(Path::new(mcrs_protocol::HashSize::One, hashes.to_vec()).unwrap()),
+        payload: Payload::GroupText(mcrs_protocol::GroupEncryptedPayload {
+            channel_hash: 0,
+            mac: [0; 2],
+            ciphertext: vec![seq; 16],
+        }),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn secondary_cancellation_requires_two_distinct_forwarders() {
+    use crate::app::congestion::Mode;
+    for mode in [Mode::Off, Mode::Adaptive, Mode::Redundant] {
+        let mut m = Mesh::configured(1, 1, 7, 0, &[], None, |_| Some(mode));
+        inject(&mut m, 0, group_probe(1, &[]));
+        for _ in 0..3 {
+            inject(&mut m, 0, group_probe(1, &[33]))
+        }
+        assert_eq!(m.nodes[0].port.suppressed.get(), 0);
+        inject(&mut m, 0, group_probe(1, &[34]));
+        inject(&mut m, 0, group_probe(1, &[]));
+        m.advance(6000);
+        assert_eq!(m.stats.tx, u64::from(mode != Mode::Redundant));
+        assert_eq!(
+            m.nodes[0].port.suppressed.get(),
+            u64::from(mode == Mode::Redundant)
+        );
+        inject(&mut m, 0, group_probe(2, &[]));
+        m.advance(12000);
+        assert_eq!(m.stats.tx, 1 + u64::from(mode != Mode::Redundant));
+    }
+}
+#[test]
+fn adaptive_reserves_space_and_recovers() {
+    use crate::app::congestion::Mode;
+    let mut m = Mesh::configured(2, 2, 7, 0, &[], None, |_| Some(Mode::Adaptive));
+    for i in 0..20 {
+        inject(&mut m, 0, group_probe(i, &[]));
+    }
+    assert!(m.nodes[0].port.reserved.get() > 0);
+    m.send(0, 1, 92);
+    m.advance(30000);
+    assert!(m.probes[&92].arrived.is_some());
+    assert_eq!(m.nodes[0].port.drops.get(), 0);
+    assert!(m.stats.peak_queue <= 16);
+}
+#[test]
+fn returning_local_broadcast_stops_at_origin() {
+    use crate::app::congestion::Mode;
+    let mut m = Mesh::configured(2, 2, 7, 0, &[], None, |_| Some(Mode::Adaptive));
+    m.text_bytes = 48;
+    m.send(0, 1, 3);
+    m.advance(9000);
+    assert_eq!(m.stats.tx, 2);
+    assert_eq!(m.nodes[0].port.duplicates.get(), 1);
+}
+#[test]
+fn discovery_responses_are_bounded_and_recover() {
+    use crate::app::{congestion::Mode, discovery};
+    let mut m = Mesh::configured(1, 1, 7, 0, &[], None, |_| Some(Mode::Adaptive));
+    for i in 0..10 {
+        inject(
+            &mut m,
+            0,
+            discovery::discover_neighbours_request(i).unwrap(),
+        );
+    }
+    m.advance(20000);
+    assert_eq!(m.stats.tx, 4);
+    m.advance(121000);
+    let before = m.stats.tx;
+    inject(
+        &mut m,
+        0,
+        discovery::discover_neighbours_request(12).unwrap(),
+    );
+    m.advance(140000);
+    assert_eq!(m.stats.tx, before + 1);
+}
+
+#[test]
+fn guard_staggers_startup_adverts_without_changing_the_count() {
+    use crate::app::congestion::Mode;
+    let mut m = Mesh::configured(8, 8, 3, 0, &[], None, |_| Some(Mode::Guard));
+    for n in &mut m.nodes {
+        n.peers.clear()
+    }
+    m.advance(30000);
+    assert_eq!(m.stats.tx, 0);
+    m.advance(38000);
+    assert!(m.stats.tx > 0 && m.stats.tx < 8);
+    m.advance(50000);
+    assert_eq!(m.stats.tx, 8);
 }

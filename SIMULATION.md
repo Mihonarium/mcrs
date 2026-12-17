@@ -155,11 +155,18 @@ from 0 to 1 dB changes ordinary delivery from 84.0% to 7.9%. Equal-power
 results are unusually sensitive to threshold choice. Compare several
 settings and layouts before drawing a deployment inference.
 
+## Congestion experiments
+
+Use `--policy off|guard|adaptive` and optionally `--secondary 13 14` to
+assign specific relays the redundant mode. Use `--schedule burst|slots|random`
+to choose source timing. See [CONGESTION.md](CONGESTION.md) for paired runs.
+
 ## Stock MeshCore smoke test
 
 On Linux with a C++17 compiler and a local MeshCore checkout, run
 `tools/check-stock.sh /path/to/MeshCore`. Tested with repeater-v1.19.0.
-Stock C++ serializes a fixed ACK. Two MCRS repeaters relay it. Stock C++
+Stock C++ serializes an ACK and opaque group text for each of the three
+path-hash widths. Adaptive and redundant MCRS repeaters relay them. Stock C++
 parses, routes, appends a hop and rejects a repeat with a one-entry seen table.
 The adapter uses a fixed relay policy and simulated hardware. Stock firmware
 scheduling and cryptography are outside this check. All general scenarios

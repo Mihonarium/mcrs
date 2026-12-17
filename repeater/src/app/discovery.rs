@@ -184,6 +184,13 @@ async fn handle_discover_request<P: Platform, S: Storage>(
         return None;
     }
 
+    if context.control.enabled()
+        && !context
+            .control
+            .admit_discovery(context.platform.now_millis())
+    {
+        return None;
+    }
     let public_key = context.public_key().await;
     let prefix_len = if prefix_only { 8 } else { public_key.len() };
     let payload = ControlPayload::discover_response(

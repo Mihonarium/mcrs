@@ -142,6 +142,28 @@ def main():
     }
     for name, (_, _, _, desc) in rf_args.items():
         p.add_argument("--" + name.replace("_", "-"), type=int, help=desc)
+    p.add_argument(
+        "--policy",
+        choices=["off", "guard", "adaptive"],
+        default="off",
+        help="baseline mode for all boards",
+    )
+    p.add_argument(
+        "--secondary",
+        type=int,
+        nargs="+",
+        default=[],
+        help="specific IDs allowed to suppress redundant floods",
+    )
+    p.add_argument(
+        "--schedule",
+        choices=["burst", "random", "slots"],
+        default="burst",
+        help="application submission timing within each interval",
+    )
+    p.add_argument(
+        "--drain-ms", type=int, default=0, help="extra time for pending traffic"
+    )
     a = vars(p.parse_args())
     if a["radio"] == "strict" and any(a[k] is not None for k in rf_args):
         p.error("RF parameters require --radio capture")
@@ -168,6 +190,7 @@ def main():
         min(4, opts["width"] - 1, n - 1) if preset in ("grid", "peak") else n - 1,
     )
     limits = {
+        "drain_ms": (0, 120000),
         "spread_ms": (0, (opts["interval"] * 1000) - 1),
         "text_bytes": (0, 160),
         "nodes": (2, 512),
@@ -199,7 +222,18 @@ def main():
         p.error("limit the run to 500000 probes")
     if any(i < 0 or i >= n for i in opts["defer"]):
         p.error("deferred relay IDs must be in range")
+    if opts["spread_ms"] and opts["schedule"] != "burst":
+        p.error("spread-ms only applies to burst scheduling")
+    if any(
+        i < 0 or i >= n or i not in (opts.get("relays") or range(n))
+        for i in opts["secondary"]
+    ):
+        p.error("secondary IDs must be relays in range")
     env = os.environ.copy()
+    env["MCRS_POLICY"] = opts["policy"]
+    env["MCRS_SECONDARY"] = " ".join(map(str, opts["secondary"]))
+    env["MCRS_SCHEDULE"] = opts["schedule"]
+    env["MCRS_DRAIN"] = str(opts["drain_ms"])
     env.pop("MCRS_RF", None)
     if opts["radio"] == "capture":
         for name, (default, lo, hi, _) in rf_args.items():

@@ -44,7 +44,7 @@ impl Schedule {
 
 const SENSOR_SAMPLE_TIMEOUT_MS: u32 = 2_000;
 
-/// Attempt one zero-hop advert 30 seconds after successful radio initialization.
+/// Attempt one zero-hop advert after 30 seconds plus optional congestion jitter.
 /// This runs independently of the configured periodic advert intervals.
 pub(crate) async fn startup_advert<P: Platform, S: Storage>(context: &AppContext<P, S>) {
     context.platform.delay().delay_ms(30_000).await;
@@ -146,7 +146,15 @@ async fn send_advert<P: Platform, S: Storage>(
 
     let len = packet.len();
     let region = context.outbound_region_label(&packet).await;
-    match context.enqueue_outbound(packet) {
+    let queued = if context.control.enabled() {
+        // Preserve the configured cadence. Randomize actual emission independently
+        // after each timer, including after a common power restoration.
+        let jitter = context.platform.random_u32() % 15_001;
+        context.enqueue_outbound_item(packet, jitter, None, None, super::Class::Flood)
+    } else {
+        context.enqueue_outbound(packet)
+    };
+    match queued {
         Ok(()) => match region {
             Some(region) => info!(
                 "Periodic: queued {} advert {} bytes region={}",

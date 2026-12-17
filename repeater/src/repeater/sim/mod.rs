@@ -159,10 +159,21 @@ impl Mesh {
     fn with_roles(
         count: usize,
         width: usize,
+        seed: u64,
+        drift: i64,
+        deferred: &[usize],
+        relays: Option<&[usize]>,
+    ) -> Self {
+        Self::configured(count, width, seed, drift, deferred, relays, |_| None)
+    }
+    fn configured(
+        count: usize,
+        width: usize,
         mut seed: u64,
         drift: i64,
         deferred: &[usize],
         relays: Option<&[usize]>,
+        mode: impl Fn(usize) -> Option<crate::app::congestion::Mode>,
     ) -> Self {
         let time = Rc::new(Cell::new(0));
         let mut nodes = Vec::new();
@@ -173,6 +184,7 @@ impl Mesh {
                 seed ^ seed.rotate_left(29) ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
             let mut port = Port::new(time.clone(), id, radio_seed, ppm);
             port.defer = deferred.contains(&id);
+            port.mode = mode(id);
             port.relay = relays.is_none_or(|ids| ids.contains(&id));
             let port = Rc::new(port);
             let mut n = Node {

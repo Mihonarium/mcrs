@@ -32,6 +32,9 @@ impl Storage for Flash {
 }
 
 pub(super) struct Port {
+    pub mode: Option<crate::app::congestion::Mode>,
+    pub suppressed: Cell<u64>,
+    pub reserved: Cell<u64>,
     pub defer: bool,
     pub relay: bool,
     pub now: Rc<Cell<u64>>,
@@ -73,6 +76,9 @@ impl Port {
             queued: Cell::default(),
             voltage: Cell::new(4100),
             started: Cell::default(),
+            mode: None,
+            suppressed: Cell::default(),
+            reserved: Cell::default(),
             defer: false,
             relay: true,
             rng: Cell::new(seed),
@@ -240,6 +246,9 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     let board = Board(port.clone());
     let defaults = AppConfig::generated_defaults(board.identity_seed());
     let mut config = AppConfig::load_or_create(&mut flash, defaults);
+    if let Some(mode) = port.mode {
+        config.set_congestion(mode)
+    }
     config.set_flood_defer(port.defer);
     config.set_repeat_enabled(port.relay);
     let mut radio = Modem(port.clone(), config.radio());
@@ -248,7 +257,11 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     let mut sensors = Board(port.clone());
     let mut battery = Board(port.clone());
     // The executor polls this board task whenever a new probe arrives.
+    let previous = (port.suppressed.get(), port.reserved.get());
     let observe = poll_fn(|_| {
+        let (suppressed, reserved) = ctx.congestion_counts();
+        port.suppressed.set(previous.0 + u64::from(suppressed));
+        port.reserved.set(previous.1 + u64::from(reserved));
         while let Some(bytes) = port.outbound.borrow_mut().pop_front() {
             if ctx.enqueue_outbound(bytes).is_err() {
                 port.drops.set(port.drops.get() + 1);
@@ -273,4 +286,38 @@ impl Flash {
     pub(super) fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
         self.0.borrow().clone()
     }
+}
+
+#[test]
+fn congestion_cli_persists_and_recovers() {
+    use crate::app::{
+        AppContext, cli::handle_privileged_tcp_command, config::AppConfig, congestion::Mode,
+    };
+    use embassy_futures::block_on;
+    let mut flash = Flash::default();
+    let board = Board(Rc::new(Port::new(Rc::new(Cell::new(0)), 0, 7, 0)));
+    let defaults = || AppConfig::generated_defaults([7; 32]);
+    let ctx = AppContext::new(board, defaults(), flash.clone());
+    let command = |line: &str| {
+        block_on(handle_privileged_tcp_command(line, &ctx))
+            .unwrap()
+            .text
+    };
+    for mode in [Mode::Guard, Mode::Adaptive, Mode::Redundant, Mode::Off] {
+        assert_eq!(command(&format!("set congestion {}", mode.name())), "OK");
+        assert_eq!(command("get congestion"), format!("> {}", mode.name()));
+        assert_eq!(
+            AppConfig::load_or_create(&mut flash, defaults()).congestion(),
+            mode
+        );
+    }
+    assert!(command("set congestion bogus").contains("Error"));
+    assert_eq!(command("get congestion"), "> off");
+    assert!(command("get congestion.stats").contains("suppressed=0"));
+    command("set congestion adaptive");
+    command("unset congestion");
+    assert_eq!(
+        command("get congestion"),
+        format!("> {}", defaults().congestion().name())
+    );
 }

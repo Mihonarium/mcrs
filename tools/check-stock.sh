@@ -16,7 +16,15 @@ HEADER
 echo 'class Stream;' > "$work/Stream.h"
 "${CXX:-c++}" -std=c++17 -ffunction-sections -Wl,--gc-sections -I"$work" -I"$src" \
     "$src"/{Packet,Dispatcher,Mesh,helpers/StaticPoolPacketManager}.cpp tools/stock-relay.cpp -o "$work/codec"
-"$work/codec" > "$work/in"
+for kind in ack group; do
+    for width in 1 2 3; do
+        "$work/codec" "$kind" "$width" emit > "$work/$kind-$width.in"
+    done
+done
 MCRS_CODEC_DIR="$work" cargo test --locked -p mcrs-repeater --lib \
     repeater::sim::scenarios::stock_endpoints -- --exact
-"$work/codec" verify < "$work/out"
+for kind in ack group; do
+    for width in 1 2 3; do
+        "$work/codec" "$kind" "$width" verify < "$work/$kind-$width.out"
+    done
+done

@@ -50,6 +50,10 @@ Changes apply immediately to newly queued packets; `unset tier` restores the ima
 default. Tiers 0, 2, 5 and 10 roughly match MeshCore `txdelay` windows of 0.6, 0.5,
 0.35 and 0.1 respectively. Direct traffic is unaffected.
 
+## Congestion control
+
+See [CONGESTION.md](CONGESTION.md) for the optional `congestion` modes, counters and rollout guidance. The default is `off`.
+
 ## Staggering redundant routes
 
 Use `set flood.defer 1` only on selected secondary repeaters where two relays

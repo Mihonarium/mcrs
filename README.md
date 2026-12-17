@@ -118,6 +118,7 @@ The firmware has some opinionated defaults when compared to the official repeate
   when needed.
 
 ### Offline mesh simulation
+See [congestion control](CONGESTION.md) for optional repeater settings and delivery benchmarks.
 
 See [SIMULATION.md](SIMULATION.md) for host tests, network scenarios and the stock MeshCore compatibility check.
 

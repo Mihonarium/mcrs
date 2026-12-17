@@ -2,6 +2,8 @@ pub(crate) mod acl;
 pub(crate) mod battery;
 pub mod cli;
 pub mod config;
+pub(crate) mod congestion;
+use congestion::{Class, Control};
 mod crypto;
 pub mod discovery;
 pub mod identity;
@@ -126,6 +128,7 @@ pub struct AppContext<P, S> {
     remote_logins: AppMutex<remote::RemoteLoginTable>,
     inbound: Channel<CriticalSectionRawMutex, RxEvent, INBOUND_QUEUE_CAPACITY>,
     outbound: SortedOutboundChannel,
+    control: Control,
 
     #[cfg(feature = "mqtt")]
     pub mqtt: mqtt::MqttContext,
@@ -162,6 +165,8 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
     pub(crate) fn new(platform: P, config: config::AppConfig, storage: S) -> Self {
         let started_at_ms = platform.now_millis();
         let memory = platform.memory_profile();
+        let control = Control::default();
+        control.mode.set(config.congestion());
 
         Self {
             platform,
@@ -172,6 +177,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             remote_logins: Mutex::new(remote::RemoteLoginTable::new()),
             inbound: Channel::new(),
             outbound: SortedOutboundChannel::new(memory.outbound_queue_len),
+            control,
 
             #[cfg(feature = "mqtt")]
             mqtt: MqttContext::new(),
@@ -253,6 +259,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         let previous_intervals = periodic::intervals(&config);
         let previous_lowvoltage = config.lowvoltage();
         update(&mut config)?;
+        self.control.mode.set(config.congestion());
         let lowvoltage = config.lowvoltage();
         if lowvoltage.enabled != previous_lowvoltage.enabled
             || lowvoltage.sleep_mv != previous_lowvoltage.sleep_mv
@@ -409,6 +416,11 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         self.with_identity(|identity| *identity.node_hash()).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn congestion_counts(&self) -> (u32, u32) {
+        (self.control.suppressed.get(), self.control.reserved.get())
+    }
+
     pub fn status(&self) -> Status {
         let uptime_millis = self
             .platform
@@ -556,7 +568,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         packet: Vec<u8>,
         delay_ms: u32,
     ) -> Result<(), OutboundError> {
-        self.enqueue_outbound_item(packet, delay_ms, None, None)
+        self.enqueue_outbound_item(packet, delay_ms, None, None, Class::Normal)
     }
 
     fn enqueue_outbound_reply(
@@ -564,7 +576,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         packet: Vec<u8>,
         action: Option<cli::PostReplyAction>,
     ) -> Result<(), OutboundError> {
-        self.enqueue_outbound_item(packet, 0, action, None)
+        self.enqueue_outbound_item(packet, 0, action, None, Class::Normal)
     }
 
     fn enqueue_forward(
@@ -572,11 +584,14 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         packet: Vec<u8>,
         delay_ms: u32,
         signature: [u8; 8],
+        class: Class,
     ) -> Result<bool, OutboundError> {
         if !self.reserve_forward(signature)? {
             return Ok(false);
         }
-        if let Err(error) = self.enqueue_outbound_item(packet, delay_ms, None, Some(signature)) {
+        if let Err(error) =
+            self.enqueue_outbound_item(packet, delay_ms, None, Some(signature), class)
+        {
             self.release_forward(signature, false);
             return Err(error);
         }
@@ -600,7 +615,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             return Ok(false);
         };
         let final_delay = delay_ms.saturating_add(if extra { MULTI_ACK_SPACING_MS } else { 0 });
-        if !self.enqueue_forward(encoded, final_delay, signature)? {
+        if !self.enqueue_forward(encoded, final_delay, signature, Class::Normal)? {
             return Ok(false);
         }
         if extra {
@@ -629,6 +644,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
                     dedup_signature: None,
                     post_tx_action: None,
                     is_forward: true,
+                    class: Class::Normal,
                 };
                 if self.outbound.try_send(queued).is_err() {
                     warn!("Multi-ACK: extra copy could not be queued");
@@ -644,7 +660,17 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
         delay_ms: u32,
         post_tx_action: Option<cli::PostReplyAction>,
         dedup_signature: Option<[u8; 8]>,
+        class: Class,
     ) -> Result<(), OutboundError> {
+        if class != Class::Normal
+            && self.outbound.capacity > 1
+            && self.outbound.len() + 1 >= self.outbound.capacity
+        {
+            self.control
+                .reserved
+                .set(self.control.reserved.get().saturating_add(1));
+            return Err(OutboundError::QueueFull);
+        }
         let queued = QueuedTransmit {
             expires_at_ms: self
                 .platform
@@ -657,6 +683,7 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             dedup_signature,
             post_tx_action,
             is_forward: dedup_signature.is_some(),
+            class,
         };
         self.outbound.try_send(queued)
     }
@@ -817,6 +844,7 @@ struct PendingDiscover {
 }
 
 struct QueuedTransmit {
+    class: Class,
     expires_at_ms: u64,
     eligible_at_ms: u64,
     tx_attempts: u8,
@@ -829,6 +857,7 @@ struct QueuedTransmit {
 
 #[derive(Clone, Copy)]
 struct NextOutbound {
+    index: usize,
     expires_at_ms: u64,
     is_forward: bool,
     eligible_at_ms: u64,
@@ -882,9 +911,27 @@ impl SortedOutboundChannel {
         })
     }
 
-    fn next(&self) -> Option<NextOutbound> {
+    // Priority is bounded. An overdue flood wins after two seconds.
+    // Inspect and remove without an await between them, preserving queue order.
+    fn select(&self, now: u64) -> Option<NextOutbound> {
         self.queue.lock(|queue| {
-            queue.borrow().first().map(|queued| NextOutbound {
+            let q = queue.borrow();
+            let head = q.first()?;
+            let index = if head.class != Class::Normal
+                && head.eligible_at_ms <= now
+                && now - head.eligible_at_ms < 2000
+                && head.expires_at_ms > now
+            {
+                q.iter()
+                    .take_while(|p| p.eligible_at_ms <= now)
+                    .position(|p| p.class == Class::Normal)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let queued = &q[index];
+            Some(NextOutbound {
+                index,
                 expires_at_ms: queued.expires_at_ms,
                 is_forward: queued.is_forward,
                 eligible_at_ms: queued.eligible_at_ms,
@@ -892,22 +939,45 @@ impl SortedOutboundChannel {
             })
         })
     }
-
-    fn next_after_reset(&self) -> Option<NextOutbound> {
-        self.changed.reset();
-        self.next()
+    #[cfg(test)]
+    fn next(&self) -> Option<NextOutbound> {
+        self.select(0)
     }
-
+    fn next_after_reset(&self, now: u64) -> Option<NextOutbound> {
+        self.changed.reset();
+        self.select(now)
+    }
+    #[cfg(test)]
     fn take_first(&self) -> Option<QueuedTransmit> {
+        self.take(0)
+    }
+    fn take(&self, index: usize) -> Option<QueuedTransmit> {
         self.queue.lock(|queue| {
-            let mut queue = queue.borrow_mut();
-            if queue.is_empty() {
-                None
-            } else {
-                self.active.store(1, Ordering::Relaxed);
-                Some(queue.remove(0))
+            let mut q = queue.borrow_mut();
+            if index >= q.len() {
+                return None;
             }
+            self.active.store(1, Ordering::Relaxed);
+            Some(q.remove(index))
         })
+    }
+    fn suppress(&self, signature: [u8; 8], packet: &Packet) -> bool {
+        let removed = self.queue.lock(|queue| {
+            let mut q = queue.borrow_mut();
+            let i = q
+                .iter()
+                .position(|p| p.dedup_signature == Some(signature))?;
+            if !q[i].class.redundant(packet) {
+                return None;
+            }
+            Some(q.remove(i))
+        });
+        if removed.is_some() {
+            self.changed.signal(());
+            true
+        } else {
+            false
+        }
     }
 
     fn retry_current<P: Platform, S: Storage>(
@@ -1122,7 +1192,11 @@ where
                     );
                     continue;
                 }
-                context.record_rx_airtime(radio_config.packet_airtime_ms(packet.len));
+                let rx_ms = radio_config.packet_airtime_ms(packet.len);
+                context.record_rx_airtime(rx_ms);
+                context
+                    .control
+                    .observe(context.platform.now_millis(), rx_ms);
                 let payload = &receive_buffer[..packet.len];
 
                 debug!(
@@ -1208,7 +1282,17 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
             .await
             {
                 debug!("Discovery response: queueing {} bytes", response.len());
-                if context.enqueue_outbound(response).is_err() {
+                let result = if context.control.enabled() {
+                    let airtime = context
+                        .with_config(|c| c.radio().packet_airtime_ms(response.len()))
+                        .await;
+                    let max_ms = airtime.saturating_mul(10).clamp(120, 10000);
+                    let delay = context.platform.random_u32() % (max_ms + 1);
+                    context.enqueue_outbound_item(response, delay, None, None, Class::Flood)
+                } else {
+                    context.enqueue_outbound(response)
+                };
+                if result.is_err() {
                     error!("Discovery response: outbound queue full");
                 }
             }
@@ -1235,12 +1319,12 @@ where
         .with_config(|config| (config.duty_cycle_percent(), config.repeat_enabled()))
         .await;
     let now_ms = context.platform.now_millis();
-    let next = context.outbound.next()?;
+    let next = context.outbound.select(now_ms)?;
     if now_ms >= next.expires_at_ms || (next.is_forward && !repeat_enabled) {
         if now_ms >= next.expires_at_ms {
             warn!("Outbound packet: dropped, queue lifetime exceeded");
         }
-        if let Some(queued) = context.outbound.take_first() {
+        if let Some(queued) = context.outbound.take(next.index) {
             context.finish_forward(queued.dedup_signature, false);
             context.outbound.complete_current();
         }
@@ -1260,7 +1344,7 @@ where
     {
         return None;
     }
-    let mut queued = context.outbound.take_first()?;
+    let mut queued = context.outbound.take(next.index)?;
     let region = context.outbound_region_label(&queued.packet).await;
     let transmit_result = match radio.channel_status(context.platform.now_millis()).await {
         Ok(ChannelStatus::Clear) => radio.transmit(&queued.packet).await,
@@ -1270,6 +1354,7 @@ where
             return Some(until_ms);
         }
         Ok(ChannelStatus::Busy) if queued.cad_attempts + 1 < CAD_MAX_ATTEMPTS => {
+            context.control.observe(context.platform.now_millis(), 100);
             let delay_ms = cad_busy_backoff_ms(
                 radio_config.packet_airtime_ms(queued.packet.len()),
                 radio_config.symbol_time_ms(),
@@ -1324,6 +1409,18 @@ where
     context.record_packet_sent();
     if let Ok(packet) = Packet::decode(&queued.packet) {
         increment_route_counter(packet.route_type, &context.sent_direct, &context.sent_flood);
+        // Remember our own successfully sent broadcasts so a looped-back copy
+        // does not turn the source into an extra relay. Never filter direct replies.
+        if context.control.enabled()
+            && !queued.is_forward
+            && packet.route_type.is_flood()
+            && let Ok(signature) = packet.dedup_signature()
+        {
+            context
+                .seen_packets
+                .borrow_mut()
+                .touch(signature, context.platform.now_millis());
+        }
     }
 
     #[cfg(feature = "mqtt")]
@@ -1333,6 +1430,9 @@ where
 
     let airtime_ms = radio_config.packet_airtime_ms(queued.packet.len());
     context.record_tx_airtime(airtime_ms);
+    context
+        .control
+        .observe(context.platform.now_millis(), airtime_ms);
     airtime_budget.record_transmit(
         context.platform.now_millis(),
         airtime_ms,
@@ -1393,7 +1493,7 @@ where
         .with_config(|config| config.duty_cycle_percent())
         .await;
     let now_ms = context.platform.now_millis();
-    let next = context.outbound.next_after_reset();
+    let next = context.outbound.next_after_reset(now_ms);
     let budget_ready_ms = match next {
         Some(_) if duty_cycle_percent >= 100 => Some(now_ms),
         Some(queued) => airtime_budget.ready_at_ms(
@@ -1404,7 +1504,7 @@ where
         None => Some(now_ms),
     };
     let Some(budget_ready_ms) = budget_ready_ms else {
-        if let Some(queued) = context.outbound.take_first() {
+        if let Some(queued) = next.and_then(|n| context.outbound.take(n.index)) {
             context.finish_forward(queued.dedup_signature, false);
             context.outbound.complete_current();
             context.record_packet_error();
@@ -1524,12 +1624,29 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         return;
     }
 
+    let class = Class::for_packet(&packet, context.control.mode.get());
     let encoded_len = encoded.len();
     let delay_ms = if packet.route_type.is_flood() {
         context
             .with_config(|config| {
                 let airtime = config.radio().packet_airtime_ms(encoded_len);
-                let delay = flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
+                let legacy =
+                    flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
+                let delay = if class != Class::Normal
+                    && config.congestion() != congestion::Mode::Guard
+                    && !config.flood_defer()
+                {
+                    context.control.delay(
+                        context.platform.now_millis(),
+                        airtime,
+                        config.tier(),
+                        context.platform.random_u32(),
+                        context.outbound.len(),
+                        legacy,
+                    )
+                } else {
+                    legacy
+                };
                 // Separate a designated secondary route from a hidden primary relay.
                 // Keep the existing jitter and carrier check on both routes.
                 if config.flood_defer() {
@@ -1545,9 +1662,18 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
             .await;
         forwarding_delay_ms(signature, node_hash, airtime_ms)
     };
-    match context.enqueue_forward(encoded, delay_ms, signature) {
+    match context.enqueue_forward(encoded, delay_ms, signature, class) {
         Ok(true) => {}
         Ok(false) => {
+            if matches!(class, Class::Secondary { .. })
+                && context.outbound.suppress(signature, &packet)
+            {
+                context.release_forward(signature, true);
+                context
+                    .control
+                    .suppressed
+                    .set(context.control.suppressed.get().saturating_add(1));
+            }
             increment_route_counter(
                 packet.route_type,
                 &context.duplicates_direct,
@@ -2010,9 +2136,34 @@ mod tests {
             dedup_signature: None,
             post_tx_action: None,
             is_forward: false,
+            class: Class::Normal,
         }
     }
 
+    #[test]
+    fn priority_respects_eligibility_and_aging() {
+        let ch = SortedOutboundChannel::new(3);
+        let mut first = queued(10);
+        first.class = Class::Flood;
+        ch.try_send(first).unwrap();
+        ch.try_send(queued(50)).unwrap();
+        assert_eq!(ch.select(49).unwrap().index, 0);
+        assert_eq!(ch.select(50).unwrap().index, 1);
+        assert_eq!(ch.select(2010).unwrap().index, 0);
+    }
+    #[test]
+    fn direct_and_ack_are_never_secondary() {
+        let mut ack = ack_packet(1, 4, None);
+        assert_eq!(
+            Class::for_packet(&ack, congestion::Mode::Redundant),
+            Class::Normal
+        );
+        ack.route_type = RouteType::Flood;
+        assert_eq!(
+            Class::for_packet(&ack, congestion::Mode::Redundant),
+            Class::Normal
+        );
+    }
     #[test]
     fn cad_backoff_uses_full_windows_and_caps_growth() {
         for (attempt, upper_ms) in [
