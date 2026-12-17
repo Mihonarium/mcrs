@@ -113,20 +113,29 @@ def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=
             env=env,
             text=True,
         )
+    retries = {}
     origins = {}
     seen = {}
     for line in raw.splitlines():
-        if line.startswith(("origin ", "arrival ")):
+        if line.startswith("retry "):
+            _, copy, original = line.split()
+            retries[int(copy)] = int(original)
+        elif line.startswith(("origin ", "arrival ")):
             typ, k, i, t = line.split()
             k, i, t = int(k), int(i), int(t)
             if typ == "origin":
+                if k in retries:
+                    assert origins[retries[k]][0] == i
+                    continue
                 origins[k] = (i, t)
                 seen[k] = {}
-            elif (diversity or i < n) and i % n != origins[k][0] % n:
-                seen[k].setdefault(i % n, t - origins[k][1])
+            else:
+                k = retries.get(k, k)
+                if (diversity or i < n) and i % n != origins[k][0] % n:
+                    seen[k].setdefault(i % n, t - origins[k][1])
     report = json.loads(raw.split("MCRS_REPORT ")[1].splitlines()[0])
-    assert report["sent"] == len(origins) == n
-    return [
+    assert report["sent"] - len(retries) == len(origins) == n
+    result = [
         n,
         g,
         seed,
@@ -140,6 +149,9 @@ def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=
         report["tx"],
         sum(b["tx_ms"] for b in report["boards"]),
     ]
+    if "MCRS_RETRY" in env:
+        result.append(len(retries))
+    return result
 
 
 if __name__ == "__main__":

@@ -84,6 +84,8 @@ struct Flight {
     targets: Vec<usize>,
 }
 struct Probe {
+    source: usize,
+    echoed: bool,
     target: usize,
     start: u64,
     arrived: Option<u64>,
@@ -261,6 +263,8 @@ impl Mesh {
                 .insert(
                     seq,
                     Probe {
+                        source: src,
+                        echoed: false,
                         target,
                         start: self.time.get(),
                         arrived: None
@@ -363,9 +367,13 @@ impl Mesh {
                 }
                 if let Some(id) = probe_id(&f.frame.data)
                     && let Some(item) = self.probes.get_mut(&id)
-                    && item.target == i
-                    && item.arrived.is_none()
                 {
+                    if item.source == i {
+                        item.echoed = true;
+                    }
+                    if item.target != i || item.arrived.is_some() {
+                        continue;
+                    }
                     item.arrived = Some(now);
                     self.stats.delivered += 1;
                     self.stats.latencies.push(now - item.start);

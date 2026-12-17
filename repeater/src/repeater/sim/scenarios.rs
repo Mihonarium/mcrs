@@ -307,6 +307,7 @@ fn report() {
     #[derive(Default)]
     struct Events {
         send: Vec<u64>,
+        retry: Vec<u64>,
         reset: bool,
         split: bool,
     }
@@ -318,6 +319,12 @@ fn report() {
         .map(|s| s.parse::<u64>().unwrap())
         .unwrap_or(interval * 1000);
     assert!((1..=interval * 1000).contains(&window));
+    let retry = env::var("MCRS_RETRY").unwrap_or_default();
+    if !retry.is_empty() {
+        assert!(matches!(retry.as_str(), "echo" | "always"));
+        assert!(m.audience && seconds == interval && src == 0 && burst * 2 == count as u64);
+    }
+    let mut retry_seed = seed ^ 0x4cc8a3aa;
     let mut source_seed = seed ^ 0xae71c5506319;
     for t in (0..end).step_by(interval as usize * 1000) {
         for i in 0..burst {
@@ -328,7 +335,11 @@ fn report() {
                 _ => i * spread / (burst - 1).max(1),
             };
             if at < end {
-                events.entry(at).or_default().send.push(i)
+                events.entry(at).or_default().send.push(i);
+                if !retry.is_empty() {
+                    let delay = 8000 + u64::from(random(&mut retry_seed)) % 8001;
+                    events.entry(at + delay).or_default().retry.push(i);
+                }
             }
         }
     }
@@ -354,6 +365,7 @@ fn report() {
         t,
         Events {
             send,
+            retry: due,
             reset: boot,
             split,
         },
@@ -367,6 +379,18 @@ fn report() {
             let id = random(&mut faults) as usize % count;
             if m.nodes[id].task.is_some() {
                 m.reset(id, false)
+            }
+        }
+        for i in due {
+            let (&original, probe) = m
+                .probes
+                .iter()
+                .find(|(_, p)| p.source == i as usize)
+                .unwrap();
+            if retry == "always" || !probe.echoed {
+                seq += 1;
+                println!("retry {seq} {original}");
+                m.send(i as usize, (dst + i) as usize % count, seq);
             }
         }
         for i in send {

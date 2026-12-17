@@ -49,3 +49,30 @@ class BerkeleyModel(unittest.TestCase):
                     )
                 )
                 self.assertEqual(len(extra), 18 * 17 // 2)
+
+
+class LinkBudget(unittest.TestCase):
+    def test_power_only_changes_roof_outgoing(self):
+        from unittest.mock import patch
+
+        import numpy as np
+
+        from link_budget import network
+
+        a, b = np.triu_indices(4, 1)
+        m = -122.5 - 10 * ((a < 2).astype(int) + (b < 2))
+
+        def edge(case):
+            return [
+                tuple(map(int, line.split()))
+                for line in network("fake", 2, 1, case).splitlines()
+            ]
+
+        with patch("link_budget.terrain", return_value=(a, b, m, np.zeros(6))):
+            base = edge("default")
+            for (i, j, x, y), (_, _, f, g) in zip(base, edge("high_tx"), strict=True):
+                self.assertEqual(f - x, 8 * (i >= 2))
+                self.assertEqual(g - y, 8 * (j >= 2))
+            self.assertEqual(base, edge("quiet_rx"))
+            self.assertEqual(base[-1], (2, 3, -116, -116))
+            self.assertEqual(base[1], (0, 2, -127, -127))

@@ -38,3 +38,25 @@ class Layouts(unittest.TestCase):
             self.assertEqual(p["checks"], 60)
             self.assertLessEqual(8 * p["everyone"], p["usable"])
             self.assertLessEqual(p["usable"], p["scheduled"])
+
+    def test_retry_preserves_deadline_and_receiver_identity(self):
+        from unittest.mock import patch
+
+        from houses import trial
+
+        data = """origin 1 0 0
+arrival 1 1 1000
+origin 2 1 12000
+origin 3 2 13000
+retry 4 1
+origin 4 0 14000
+arrival 4 1 15000
+arrival 4 2 31000
+MCRS_REPORT {"sent":4,"tx":4,"boards":[]}
+"""
+        with patch("houses.subprocess.check_output", return_value=data):
+            r = trial(
+                ("sim", 3, "fake", 0, "access", "off"), "edges", {"MCRS_RETRY": "echo"}
+            )
+        self.assertEqual(r[5:9], [2, 1, 0, 2])
+        self.assertEqual(r[-1], 1)
