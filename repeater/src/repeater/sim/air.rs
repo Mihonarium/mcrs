@@ -15,6 +15,9 @@ pub(super) struct Air {
     pub sense_symbols: u64,
     pub slow_db: f64,
     pub background: u64,
+    // Optional receiver-specific total external power (mW) and CAD flag.
+    local: Vec<Vec<(u64, f64, bool)>>,
+    changes: Vec<u64>,
     pub late_lock: bool,
     seed: u64,
     counters: Vec<u64>,
@@ -90,6 +93,8 @@ impl Air {
             sense_symbols: 0,
             slow_db: 0.,
             background: 0,
+            local: vec![Vec::new(); n],
+            changes: Vec::new(),
             late_lock: false,
             seed: seed ^ 0x8f21657aab203a54,
             counters: vec![0; n],
@@ -104,7 +109,39 @@ impl Air {
     // Independent, fixed-grid bursts of external co-channel energy. Split at
     // boundaries so the outcome doesn't depend on executor polling frequency.
     const SLOT: u64 = 250;
+    pub fn load_external(&mut self, text: &str) {
+        assert_eq!(self.background, 0);
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            let t = cols.next().unwrap().parse::<u64>().unwrap();
+            let i = cols.next().unwrap().parse::<usize>().unwrap();
+            let power = cols.next().unwrap().parse::<f64>().unwrap();
+            let cad = cols.next().unwrap().parse::<u8>().unwrap();
+            assert!(cols.next().is_none() && cad <= 1 && (0.0..=1.0).contains(&power));
+            assert!(self.local[i].last().is_none_or(|r| r.0 < t));
+            self.local[i].push((t, power, cad != 0));
+            self.changes.push(t);
+        }
+        self.changes.sort_unstable();
+        self.changes.dedup();
+    }
+    fn external(&self, i: usize, t: u64) -> (f64, bool) {
+        let v = &self.local[i];
+        let k = v.partition_point(|x| x.0 <= t);
+        if k == 0 {
+            (0., false)
+        } else {
+            (v[k - 1].1, v[k - 1].2)
+        }
+    }
     pub fn boundary(&self, t: u64) -> u64 {
+        if !self.changes.is_empty() {
+            return self
+                .changes
+                .get(self.changes.partition_point(|x| *x <= t))
+                .copied()
+                .unwrap_or(u64::MAX);
+        }
         if self.background == 0 {
             u64::MAX
         } else {
@@ -116,7 +153,7 @@ impl Air {
             && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
     }
     pub fn busy(&self, i: usize, now: u64) -> bool {
-        if self.interference(now) {
+        if self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
             return true;
         }
         self.signals.iter().any(|s| {
@@ -200,6 +237,14 @@ impl Air {
             (0., 0, None)
         };
         let mut total = vec![background; nodes.len()];
+        if !self.changes.is_empty() {
+            for (i, entry) in total.iter_mut().enumerate() {
+                let (power, _) = self.external(i, t);
+                if power > 0. {
+                    *entry = (power, 1, None);
+                }
+            }
+        }
         for s in &self.signals {
             let (power, n, _) = &mut total[s.to];
             *power += s.power;
@@ -488,4 +533,22 @@ mod tests {
         air.step(&mesh.nodes, 0, 200);
         assert!(air.finish(0, &mut Stats::default(), false, 200).is_empty());
     }
+}
+
+#[test]
+fn local_interference_changes_only_the_intended_receiver() {
+    let mut a = Air::new(
+        9,
+        2,
+        crate::app::config::AppConfig::generated_defaults([1; 32]).radio(),
+    );
+    a.load_external("10 0 1e-9 1\n15 1 1e-10 0\n20 0 0 0\n");
+    assert_eq!(a.boundary(9), 10);
+    assert_eq!(a.boundary(10), 15);
+    assert!(a.busy(0, 10));
+    assert!(!a.busy(1, 15));
+    assert!(!a.busy(0, 20));
+    assert_eq!(a.external(1, 15).0, 1e-10);
+    assert_eq!(a.external(0, 9).0, 0.);
+    assert_eq!(a.boundary(20), u64::MAX);
 }

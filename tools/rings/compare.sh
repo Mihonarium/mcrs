@@ -25,6 +25,19 @@ exe=$(python3 -c 'import json,sys
 [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
 print(path)' < "$work/build.jsonl")
 cd "$root"
+if [[ ${1:-} == outage-siting ]]; then shift; python3 tools/coverage/outage_siting.py "$exe" "$@"; exit 0; fi
+if [[ ${1:-} == path-repair ]]; then shift; python3 tools/coverage/path_repair.py "$exe" "$@"; exit 0; fi
+if [[ ${1:-} == connected-layouts ]]; then
+    shift
+    python3 tools/coverage/connected_layouts.py "$exe" "$@"
+    exit 0
+fi
+if [[ ${1:-} == interference ]]; then shift; python3 tools/coverage/interference.py "$exe" "$@"; exit 0; fi
+if [[ ${1:-} == fallback ]]; then
+    shift
+    python3 tools/coverage/fallback.py "$exe" "$@"
+    exit 0
+fi
 if [[ ${1:-} == joint ]]; then
     shift
     python3 tools/coverage/joint.py "$exe" "$@"

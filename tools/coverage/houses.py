@@ -56,7 +56,15 @@ def edges(g, n, seed):
     return "".join(out)
 
 
-def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=False):
+def trial(
+    args,
+    custom_edges=None,
+    overrides=None,
+    roof_origin=False,
+    diversity=False,
+    *,
+    capture=False,
+):
     exe, n, g, seed, pace, mode = args
     env = {
         k: v
@@ -113,6 +121,8 @@ def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=
             env=env,
             text=True,
         )
+    if capture:
+        return raw
     retries = {}
     origins = {}
     seen = {}

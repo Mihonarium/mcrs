@@ -83,9 +83,32 @@ struct Flight {
     frame: Frame,
     targets: Vec<usize>,
 }
+#[derive(Default)]
+struct EchoEvidence {
+    first: Option<Vec<u8>>,
+    distinct: bool,
+}
+impl EchoEvidence {
+    fn observe(&mut self, hash: &[u8]) {
+        match &self.first {
+            // Compare equal hash widths only. Collision is conservative.
+            Some(first) if first.len() == hash.len() && first != hash => self.distinct = true,
+            None => self.first = Some(hash.to_vec()),
+            _ => {}
+        }
+    }
+    fn merge(&mut self, evidence: &Self) {
+        if let Some(first) = &evidence.first {
+            self.observe(first);
+        }
+        self.distinct |= evidence.distinct;
+    }
+}
 struct Probe {
     source: usize,
     echoed: bool,
+    first_echo: Option<usize>,
+    path_evidence: EchoEvidence,
     target: usize,
     start: u64,
     arrived: Option<u64>,
@@ -195,6 +218,11 @@ impl Mesh {
                 .unwrap_or(0);
             port.mode = mode(id);
             port.relay = relays.is_none_or(|ids| ids.contains(&id));
+            if port.relay {
+                if let Ok(ms) = std::env::var("WHY_SCAN") {
+                    port.scan_ms = ms.parse().unwrap();
+                }
+            }
             let port = Rc::new(port);
             let mut n = Node {
                 port,
@@ -267,6 +295,8 @@ impl Mesh {
                     Probe {
                         source: src,
                         echoed: false,
+                        first_echo: None,
+                        path_evidence: EchoEvidence::default(),
                         target,
                         start: self.time.get(),
                         arrived: None
@@ -384,7 +414,19 @@ impl Mesh {
                     && let Some(item) = self.probes.get_mut(&id)
                 {
                     if item.source == i {
-                        item.echoed = true;
+                        if std::env::var_os("WHY_TWO").is_none()
+                            || item.first_echo.is_some_and(|id| id != f.frame.from)
+                        {
+                            item.echoed = true;
+                        }
+                        item.first_echo = Some(f.frame.from);
+                        if let Ok(packet) = Packet::decode(&f.frame.data)
+                            && let RoutePath::Normal(path) = packet.path
+                        {
+                            for hash in path.hashes() {
+                                item.path_evidence.observe(hash);
+                            }
+                        }
                     }
                     if item.target != i || item.arrived.is_some() {
                         continue;
@@ -591,4 +633,17 @@ fn test_radio(mut cfg: crate::app::config::RadioConfig) -> crate::app::config::R
             crate::app::config::SpreadingFactor::from_factor(sf.parse().unwrap()).unwrap();
     }
     cfg
+}
+
+#[test]
+fn echo_evidence_uses_only_distinct_wire_hashes() {
+    let mut a = EchoEvidence::default();
+    a.observe(&[4]);
+    a.observe(&[4]);
+    a.observe(&[5, 0]);
+    assert!(!a.distinct);
+    let mut b = EchoEvidence::default();
+    b.observe(&[5]);
+    a.merge(&b);
+    assert!(a.distinct);
 }

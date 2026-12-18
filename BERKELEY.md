@@ -1,5 +1,7 @@
 # Berkeley check-in benchmark
 
+See [BERKELEY-RESILIENCE.md](BERKELEY-RESILIENCE.md) for the subsequent RF audit, optional repair and outage-placement experiments.
+
 3,740 simulations, 89,760 source messages. Use this suite for deployment
 experiments. The other graph fixtures remain available for regression tests.
 The model has real census geography and terrain but no field calibration.

@@ -291,6 +291,9 @@ fn report() {
         for n in &m.nodes {
             n.port.noise.set(noise)
         }
+        if let Some(path) = env::var_os("MCRS_EXTERNAL") {
+            rf.load_external(&std::fs::read_to_string(path).unwrap());
+        }
         m.air = Some(rf);
     }
     if let Some(path) = env::var_os("MCRS_EDGES") {
@@ -312,6 +315,7 @@ fn report() {
     struct Events {
         send: Vec<u64>,
         retry: Vec<u64>,
+        repair: Vec<u64>,
         reset: bool,
         split: bool,
     }
@@ -325,11 +329,15 @@ fn report() {
     assert!((1..=interval * 1000).contains(&window));
     let retry = env::var("MCRS_RETRY").unwrap_or_default();
     if !retry.is_empty() {
-        assert!(matches!(retry.as_str(), "echo" | "always"));
-        assert!(m.audience && seconds == interval && src == 0 && burst * 2 == count as u64);
+        assert!(matches!(
+            retry.as_str(),
+            "echo" | "always" | "path" | "path3"
+        ));
+        assert!(m.audience && seconds == interval && src == 0 && burst * 2 <= count as u64);
     }
     let mut retry_seed = seed ^ 0x4cc8a3aa;
     let mut source_seed = seed ^ 0xae71c5506319;
+    let mut repair_seed = seed ^ 0x420df3e2;
     for t in (0..end).step_by(interval as usize * 1000) {
         for i in 0..burst {
             let at = t + match schedule.as_str() {
@@ -343,6 +351,10 @@ fn report() {
                 if !retry.is_empty() {
                     let delay = 8000 + u64::from(random(&mut retry_seed)) % 8001;
                     events.entry(at + delay).or_default().retry.push(i);
+                    if retry == "path3" {
+                        let delay = 18000 + u64::from(random(&mut repair_seed)) % 4001;
+                        events.entry(at + delay).or_default().repair.push(i);
+                    }
                 }
             }
         }
@@ -370,6 +382,7 @@ fn report() {
         Events {
             send,
             retry: due,
+            repair,
             reset: boot,
             split,
         },
@@ -385,13 +398,22 @@ fn report() {
                 m.reset(id, false)
             }
         }
-        for i in due {
+        for i in due.into_iter().chain(repair) {
             let (&original, probe) = m
                 .probes
                 .iter()
                 .find(|(_, p)| p.source == i as usize)
                 .unwrap();
-            if retry == "always" || !probe.echoed {
+            let needs_retry = if matches!(retry.as_str(), "path" | "path3") {
+                let mut evidence = EchoEvidence::default();
+                for p in m.probes.values().filter(|p| p.source == i as usize) {
+                    evidence.merge(&p.path_evidence);
+                }
+                !evidence.distinct
+            } else {
+                !probe.echoed
+            };
+            if retry == "always" || needs_retry {
                 seq += 1;
                 println!("retry {seq} {original}");
                 m.send(i as usize, (dst + i) as usize % count, seq);
