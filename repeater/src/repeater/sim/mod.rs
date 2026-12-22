@@ -378,6 +378,10 @@ impl Mesh {
                 if self.interactive {
                     let data = &f.frame.data;
                     let start = 2 + usize::from(data[1] & 63) * (1 + usize::from(data[1] >> 6));
+                    if std::env::var_os("MCRS_PATH_LOG").is_some() && start > 2 {
+                        let path = data[2..start].iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        std::println!("PATH {} {path}", 1 + (data[1] >> 6));
+                    }
                     let body = data[start..]
                         .iter()
                         .map(|b| format!("{b:02x}"))

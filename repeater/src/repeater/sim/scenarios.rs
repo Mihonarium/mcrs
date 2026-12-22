@@ -759,7 +759,7 @@ fn guard_staggers_startup_adverts_without_changing_the_count() {
 fn drive(m: &mut Mesh, end: u64) {
     use std::io::{BufRead, Write};
     m.interactive = true;
-    assert!(m.air.is_some() && env::var_os("STOCK").is_none());
+    assert!(m.air.is_some());
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let mut words = line.split_whitespace();
@@ -774,7 +774,7 @@ fn drive(m: &mut Mesh, end: u64) {
                 m.air.as_mut().unwrap().power_delta[i] = delta;
                 continue;
             }
-            assert!(item.is_ascii() && (42..=138).contains(&item.len()) && item.len() % 2 == 0);
+            assert!(item.is_ascii() && (42..=266).contains(&item.len()) && item.len() % 2 == 0);
             let bytes: Vec<_> = (0..item.len())
                 .step_by(2)
                 .map(|k| u8::from_str_radix(&item[k..k + 2], 16).unwrap())
@@ -784,6 +784,7 @@ fn drive(m: &mut Mesh, end: u64) {
                     && bytes[1] == 0
                     && Packet::decode(&bytes).is_ok()
             );
+            assert!(env::var_os("STOCK").is_none() || !m.nodes[i].port.relay);
             let p = &m.nodes[i].port;
             p.outbound.borrow_mut().push_back(bytes);
             p.due.set(m.time.get());

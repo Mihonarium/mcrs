@@ -1,0 +1,37 @@
+--- a/repeater/src/repeater/sim/mod.rs
++++ b/repeater/src/repeater/sim/mod.rs
+@@ -86,6 +86,7 @@
+ struct Probe {
+     source: usize,
+     echoed: bool,
++    first_echo: Option<usize>,
+     target: usize,
+     start: u64,
+     arrived: Option<u64>,
+@@ -195,6 +196,7 @@
+                 .unwrap_or(0);
+             port.mode = mode(id);
+             port.relay = relays.is_none_or(|ids| ids.contains(&id));
++            if port.relay { if let Ok(ms)=std::env::var("WHY_SCAN"){port.scan_ms=ms.parse().unwrap();} }
+             let port = Rc::new(port);
+             let mut n = Node {
+                 port,
+@@ -266,7 +268,7 @@
+                     seq,
+                     Probe {
+                         source: src,
+-                        echoed: false,
++                        echoed: false, first_echo:None,
+                         target,
+                         start: self.time.get(),
+                         arrived: None
+@@ -384,7 +386,8 @@
+                     && let Some(item) = self.probes.get_mut(&id)
+                 {
+                     if item.source == i {
+-                        item.echoed = true;
++                        if std::env::var_os("WHY_TWO").is_none() || item.first_echo.is_some_and(|id|id!=f.frame.from) { item.echoed=true; }
++                        item.first_echo=Some(f.frame.from);
+                     }
+                     if item.target != i || item.arrived.is_some() {
+                         continue;

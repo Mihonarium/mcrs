@@ -1,0 +1,1847 @@
+diff --git a/repeater/src/repeater/sim/air.rs b/repeater/src/repeater/sim/air.rs
+index f976297..eab2355 100644
+--- a/repeater/src/repeater/sim/air.rs
++++ b/repeater/src/repeater/sim/air.rs
+@@ -15,6 +15,9 @@ pub(super) struct Air {
+     pub sense_symbols: u64,
+     pub slow_db: f64,
+     pub background: u64,
++    // Optional receiver-specific total external power (mW) and CAD flag.
++    local: Vec<Vec<(u64, f64, bool)>>,
++    changes: Vec<u64>,
+     pub late_lock: bool,
+     seed: u64,
+     counters: Vec<u64>,
+@@ -90,6 +93,8 @@ impl Air {
+             sense_symbols: 0,
+             slow_db: 0.,
+             background: 0,
++            local: vec![Vec::new(); n],
++            changes: Vec::new(),
+             late_lock: false,
+             seed: seed ^ 0x8f21657aab203a54,
+             counters: vec![0; n],
+@@ -104,7 +109,39 @@ impl Air {
+     // Independent, fixed-grid bursts of external co-channel energy. Split at
+     // boundaries so the outcome doesn't depend on executor polling frequency.
+     const SLOT: u64 = 250;
++    pub fn load_external(&mut self, text: &str) {
++        assert_eq!(self.background, 0);
++        for line in text.lines() {
++            let mut cols = line.split_whitespace();
++            let t = cols.next().unwrap().parse::<u64>().unwrap();
++            let i = cols.next().unwrap().parse::<usize>().unwrap();
++            let power = cols.next().unwrap().parse::<f64>().unwrap();
++            let cad = cols.next().unwrap().parse::<u8>().unwrap();
++            assert!(cols.next().is_none() && cad <= 1 && (0.0..=1.0).contains(&power));
++            assert!(self.local[i].last().is_none_or(|r| r.0 < t));
++            self.local[i].push((t, power, cad != 0));
++            self.changes.push(t);
++        }
++        self.changes.sort_unstable();
++        self.changes.dedup();
++    }
++    fn external(&self, i: usize, t: u64) -> (f64, bool) {
++        let v = &self.local[i];
++        let k = v.partition_point(|x| x.0 <= t);
++        if k == 0 {
++            (0., false)
++        } else {
++            (v[k - 1].1, v[k - 1].2)
++        }
++    }
+     pub fn boundary(&self, t: u64) -> u64 {
++        if !self.changes.is_empty() {
++            return self
++                .changes
++                .get(self.changes.partition_point(|x| *x <= t))
++                .copied()
++                .unwrap_or(u64::MAX);
++        }
+         if self.background == 0 {
+             u64::MAX
+         } else {
+@@ -116,7 +153,7 @@ impl Air {
+             && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
+     }
+     pub fn busy(&self, i: usize, now: u64) -> bool {
+-        if self.interference(now) {
++        if self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
+             return true;
+         }
+         self.signals.iter().any(|s| {
+@@ -200,6 +237,14 @@ impl Air {
+             (0., 0, None)
+         };
+         let mut total = vec![background; nodes.len()];
++        if !self.changes.is_empty() {
++            for (i, entry) in total.iter_mut().enumerate() {
++                let (power, _) = self.external(i, t);
++                if power > 0. {
++                    *entry = (power, 1, None);
++                }
++            }
++        }
+         for s in &self.signals {
+             let (power, n, _) = &mut total[s.to];
+             *power += s.power;
+@@ -489,3 +534,21 @@ mod tests {
+         assert!(air.finish(0, &mut Stats::default(), false, 200).is_empty());
+     }
+ }
++
++#[test]
++fn local_interference_changes_only_the_intended_receiver() {
++    let mut a = Air::new(
++        9,
++        2,
++        crate::app::config::AppConfig::generated_defaults([1; 32]).radio(),
++    );
++    a.load_external("10 0 1e-9 1\n15 1 1e-10 0\n20 0 0 0\n");
++    assert_eq!(a.boundary(9), 10);
++    assert_eq!(a.boundary(10), 15);
++    assert!(a.busy(0, 10));
++    assert!(!a.busy(1, 15));
++    assert!(!a.busy(0, 20));
++    assert_eq!(a.external(1, 15).0, 1e-10);
++    assert_eq!(a.external(0, 9).0, 0.);
++    assert_eq!(a.boundary(20), u64::MAX);
++}
+diff --git a/repeater/src/repeater/sim/mod.rs b/repeater/src/repeater/sim/mod.rs
+index 808ecd6..7f2af16 100644
+--- a/repeater/src/repeater/sim/mod.rs
++++ b/repeater/src/repeater/sim/mod.rs
+@@ -83,9 +83,32 @@ struct Flight {
+     frame: Frame,
+     targets: Vec<usize>,
+ }
++#[derive(Default)]
++struct EchoEvidence {
++    first: Option<Vec<u8>>,
++    distinct: bool,
++}
++impl EchoEvidence {
++    fn observe(&mut self, hash: &[u8]) {
++        match &self.first {
++            // Compare equal hash widths only. Collision is conservative.
++            Some(first) if first.len() == hash.len() && first != hash => self.distinct = true,
++            None => self.first = Some(hash.to_vec()),
++            _ => {}
++        }
++    }
++    fn merge(&mut self, evidence: &Self) {
++        if let Some(first) = &evidence.first {
++            self.observe(first);
++        }
++        self.distinct |= evidence.distinct;
++    }
++}
+ struct Probe {
+     source: usize,
+     echoed: bool,
++    first_echo: Option<usize>,
++    path_evidence: EchoEvidence,
+     target: usize,
+     start: u64,
+     arrived: Option<u64>,
+@@ -195,6 +218,11 @@ impl Mesh {
+                 .unwrap_or(0);
+             port.mode = mode(id);
+             port.relay = relays.is_none_or(|ids| ids.contains(&id));
++            if port.relay {
++                if let Ok(ms) = std::env::var("WHY_SCAN") {
++                    port.scan_ms = ms.parse().unwrap();
++                }
++            }
+             let port = Rc::new(port);
+             let mut n = Node {
+                 port,
+@@ -267,6 +295,8 @@ impl Mesh {
+                     Probe {
+                         source: src,
+                         echoed: false,
++                        first_echo: None,
++                        path_evidence: EchoEvidence::default(),
+                         target,
+                         start: self.time.get(),
+                         arrived: None
+@@ -384,7 +414,19 @@ impl Mesh {
+                     && let Some(item) = self.probes.get_mut(&id)
+                 {
+                     if item.source == i {
+-                        item.echoed = true;
++                        if std::env::var_os("WHY_TWO").is_none()
++                            || item.first_echo.is_some_and(|id| id != f.frame.from)
++                        {
++                            item.echoed = true;
++                        }
++                        item.first_echo = Some(f.frame.from);
++                        if let Ok(packet) = Packet::decode(&f.frame.data)
++                            && let RoutePath::Normal(path) = packet.path
++                        {
++                            for hash in path.hashes() {
++                                item.path_evidence.observe(hash);
++                            }
++                        }
+                     }
+                     if item.target != i || item.arrived.is_some() {
+                         continue;
+@@ -592,3 +634,16 @@ fn test_radio(mut cfg: crate::app::config::RadioConfig) -> crate::app::config::R
+     }
+     cfg
+ }
++
++#[test]
++fn echo_evidence_uses_only_distinct_wire_hashes() {
++    let mut a = EchoEvidence::default();
++    a.observe(&[4]);
++    a.observe(&[4]);
++    a.observe(&[5, 0]);
++    assert!(!a.distinct);
++    let mut b = EchoEvidence::default();
++    b.observe(&[5]);
++    a.merge(&b);
++    assert!(a.distinct);
++}
+diff --git a/repeater/src/repeater/sim/scenarios.rs b/repeater/src/repeater/sim/scenarios.rs
+index a9acb9d..e2085ae 100644
+--- a/repeater/src/repeater/sim/scenarios.rs
++++ b/repeater/src/repeater/sim/scenarios.rs
+@@ -291,6 +291,9 @@ fn report() {
+         for n in &m.nodes {
+             n.port.noise.set(noise)
+         }
++        if let Some(path) = env::var_os("MCRS_EXTERNAL") {
++            rf.load_external(&std::fs::read_to_string(path).unwrap());
++        }
+         m.air = Some(rf);
+     }
+     if let Some(path) = env::var_os("MCRS_EDGES") {
+@@ -312,6 +315,7 @@ fn report() {
+     struct Events {
+         send: Vec<u64>,
+         retry: Vec<u64>,
++        repair: Vec<u64>,
+         reset: bool,
+         split: bool,
+     }
+@@ -325,11 +329,15 @@ fn report() {
+     assert!((1..=interval * 1000).contains(&window));
+     let retry = env::var("MCRS_RETRY").unwrap_or_default();
+     if !retry.is_empty() {
+-        assert!(matches!(retry.as_str(), "echo" | "always"));
+-        assert!(m.audience && seconds == interval && src == 0 && burst * 2 == count as u64);
++        assert!(matches!(
++            retry.as_str(),
++            "echo" | "always" | "path" | "path3"
++        ));
++        assert!(m.audience && seconds == interval && src == 0 && burst * 2 <= count as u64);
+     }
+     let mut retry_seed = seed ^ 0x4cc8a3aa;
+     let mut source_seed = seed ^ 0xae71c5506319;
++    let mut repair_seed = seed ^ 0x420df3e2;
+     for t in (0..end).step_by(interval as usize * 1000) {
+         for i in 0..burst {
+             let at = t + match schedule.as_str() {
+@@ -343,6 +351,10 @@ fn report() {
+                 if !retry.is_empty() {
+                     let delay = 8000 + u64::from(random(&mut retry_seed)) % 8001;
+                     events.entry(at + delay).or_default().retry.push(i);
++                    if retry == "path3" {
++                        let delay = 18000 + u64::from(random(&mut repair_seed)) % 4001;
++                        events.entry(at + delay).or_default().repair.push(i);
++                    }
+                 }
+             }
+         }
+@@ -370,6 +382,7 @@ fn report() {
+         Events {
+             send,
+             retry: due,
++            repair,
+             reset: boot,
+             split,
+         },
+@@ -385,13 +398,22 @@ fn report() {
+                 m.reset(id, false)
+             }
+         }
+-        for i in due {
++        for i in due.into_iter().chain(repair) {
+             let (&original, probe) = m
+                 .probes
+                 .iter()
+                 .find(|(_, p)| p.source == i as usize)
+                 .unwrap();
+-            if retry == "always" || !probe.echoed {
++            let needs_retry = if matches!(retry.as_str(), "path" | "path3") {
++                let mut evidence = EchoEvidence::default();
++                for p in m.probes.values().filter(|p| p.source == i as usize) {
++                    evidence.merge(&p.path_evidence);
++                }
++                !evidence.distinct
++            } else {
++                !probe.echoed
++            };
++            if retry == "always" || needs_retry {
+                 seq += 1;
+                 println!("retry {seq} {original}");
+                 m.send(i as usize, (dst + i) as usize % count, seq);
+diff --git a/tools/coverage/chirps.py b/tools/coverage/chirps.py
+new file mode 100644
+index 0000000..b70b79c
+--- /dev/null
++++ b/tools/coverage/chirps.py
+@@ -0,0 +1,147 @@
++"""Conditional LoRa payload experiment, complex baseband, one sample per chip."""
++
++import csv
++import sys
++
++import numpy as np
++
++M = 128
++B = 10
++K = np.arange(M)
++
++
++def chirp(x):
++    x = x % M
++    return np.exp(1j * np.pi * (x * x / M - x))
++
++
++REF = chirp(K)
++
++
++def book(r):
++    d = (np.arange(16)[:, None] >> np.arange(4)) & 1
++    a, b, c, e = d.T
++    return np.column_stack(
++        [a, b, c, e]
++        + ([a ^ b ^ c ^ e] if r == 5 else [a ^ b ^ c, b ^ c ^ e, a ^ b ^ e, a ^ c ^ e])
++    )
++
++
++def encode(x, r):
++    cw = book(r)[x]
++    vals = np.stack(
++        [
++            cw[..., (i - np.arange(7) - 1) % 7, i] @ (1 << np.arange(6, -1, -1))
++            for i in range(r)
++        ],
++        axis=-1,
++    )
++    return (1 + np.bitwise_xor.reduce(vals[..., None] >> np.arange(7), axis=-1)) % M
++
++
++def lookup(r):
++    allbits = (np.arange(1 << r)[:, None] >> np.arange(r)) & 1
++    if r == 5:
++        return np.arange(32) % 16
++    dist = (allbits[:, None] != book(r)).sum(-1)
++    return np.where(dist.min(-1) <= 1, dist.argmin(-1), -1)
++
++
++def decode(bins, r):
++    v = (bins - 1) % M
++    v ^= v >> 1
++    w = sum(
++        ((v[..., i, None] >> (6 - (i - np.arange(7) - 1) % 7)) & 1) << i
++        for i in range(r)
++    )
++    return lookup(r)[w]
++
++
++def experiment(r, kind, sir, snr, seed, count):
++    rng = np.random.default_rng(seed)
++    x = rng.integers(16, size=(count, B, 7))
++    y = rng.integers(16, size=x.shape)
++    if kind in ("copy", "aligned", "offset", "byte"):
++        y = x.copy()
++        if kind == "byte":
++            y[:, 0, :2] ^= 15
++    bins = encode(x, r)
++    target = REF[(K + bins[..., None]) % M].reshape(count, -1)
++    n = target.shape[1]
++    t = np.arange(n)
++    delay = rng.uniform(0, M, (count, 1))
++    df = rng.uniform(-0.005, 0.005, (count, 1)) * 910.525e3 / 62500
++    if kind in ("aligned", "offset"):
++        delay *= 0
++    if kind == "aligned":
++        df *= 0
++    u = t - delay
++    other = encode(y, r).reshape(count, -1)
++    symbols = np.take_along_axis(other, np.floor(u / M).astype(int), axis=1)
++    z = chirp(u + symbols) * np.exp(2j * np.pi * (df * t + rng.random((count, 1))))
++    if kind.startswith("burst"):
++        length = int(kind[5:])
++        start = rng.integers(n - length + 1, size=(count, 1))
++        z *= (t >= start) & (t < start + length)
++    if kind == "noise":
++        z *= 0
++    a = (
++        target
++        + z * 10 ** (-sir / 20)
++        + (rng.normal(size=z.shape) + 1j * rng.normal(size=z.shape))
++        * 10 ** (-snr / 20)
++        / np.sqrt(2)
++    )
++    est = np.abs(np.fft.fft(a.reshape(*bins.shape, M) * REF.conj(), axis=-1)).argmax(-1)
++    return ((decode(est, r) == x).all(axis=(1, 2)).sum(), (est != bins).sum())
++
++
++def check():
++    for r in (5, 8):
++        x = np.arange(112).reshape(16, 1, 7) % 16
++        assert np.array_equal(decode(encode(x, r), r), x)
++        code = book(r) @ (1 << np.arange(r))
++        for bit in range(r):
++            if r == 8:
++                assert np.array_equal(lookup(r)[code ^ (1 << bit)], np.arange(16))
++        assert experiment(r, "noise", 0, 60, 87, 4) == (4, 0)
++
++
++if __name__ == "__main__":
++    check()
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "rate",
++            "kind",
++            "sir",
++            "snr",
++            "trials",
++            "recovered",
++            "symbol_errors",
++            "total_symbols",
++        ]
++    )
++    for kind in [
++        "noise",
++        "random",
++        "copy",
++        "aligned",
++        "offset",
++        "byte",
++        "burst32",
++        "burst128",
++        "burst256",
++    ]:
++        for snr in (3, -6):
++            for sir in [0] if kind == "noise" else [-6, -3, 0, 1, 3, 6]:
++                for r in (5, 8):
++                    s, e = np.sum(
++                        [
++                            experiment(r, kind, sir, snr, 391000 + j, 32)
++                            for j in range(16)
++                        ],
++                        axis=0,
++                    )
++                    w.writerow([r, kind, sir, snr, 512, s, e, 512 * r * B])
++                    sys.stdout.flush()
+diff --git a/tools/coverage/display_site.py b/tools/coverage/display_site.py
+new file mode 100644
+index 0000000..b9d28e9
+--- /dev/null
++++ b/tools/coverage/display_site.py
+@@ -0,0 +1,115 @@
++"""Choose an optional local display from one completed check-in drill."""
++
++import csv
++import json
++import sys
++from collections import Counter
++from pathlib import Path
++
++DEADLINE = 30000
++USB = 500
++
++
++def masks(seen, delay=USB):
++    n = len(seen)
++    indoor = []
++    roof = []
++    for i, row in enumerate(seen):
++        indoor.append(
++            {
++                int(j)
++                for j, t in row.items()
++                if int(j) < n and int(j) != i and t <= DEADLINE
++            }
++        )
++        roof.append(
++            {
++                int(j) - n
++                for j, t in row.items()
++                if int(j) >= n and int(j) - n != i and t + delay <= DEADLINE
++            }
++        )
++    return indoor, roof
++
++
++def choose(indoor, roof):
++    # First maximize the count of messages completed by one extra display.
++    # Break ties by additional deliveries, then lower prior reception.
++    n = len(indoor)
++
++    def value(j):
++        saved = [len(a) for a, b in zip(indoor, roof, strict=True) if j in b - a]
++        return saved.count(n - 2), len(saved), -sum(j in a for a in indoor)
++
++    return max(range(n), key=value)
++
++
++def score(indoor, roof, sites):
++    n = len(indoor)
++    counts = [0] * n
++    full = none = hits = 0
++    for a, b in zip(indoor, roof, strict=True):
++        got = a | (b & sites)
++        hits += len(got)
++        full += len(got) == n - 1
++        none += not got
++        for j in got:
++            counts[j] += 1
++    return full, min(counts), hits, none
++
++
++def read_drill(path):
++    # One row per ordered source/receiver pair. A blank means confirmed miss.
++    with path.open() as f:
++        reader = csv.DictReader(f)
++        if reader.fieldnames != ["source", "receiver", "indoor_ms", "roof_ms"]:
++            raise ValueError("Unexpected drill columns")
++        pairs = {}
++        for row in reader:
++            i, j = int(row["source"]), int(row["receiver"])
++            if i == j or (i, j) in pairs or not 0 <= i < 40 or not 0 <= j < 40:
++                raise ValueError("Invalid site pair")
++            pairs[i, j] = row
++    n = 1 + max(max(k) for k in pairs)
++    if n < 8 or len(pairs) != n * (n - 1):
++        raise ValueError("Incomplete drill")
++    seen = [{} for _ in range(n)]
++    for (i, j), row in pairs.items():
++        for key, idx in (("indoor_ms", j), ("roof_ms", j + n)):
++            if row[key] != "":
++                delay = int(row[key])
++                if delay < 0:
++                    raise ValueError("Negative receipt delay")
++                seen[i][idx] = delay
++    return masks(seen)
++
++
++def sole(sets):
++    a, b = sets
++    lost = Counter()
++    for i, (x, y) in enumerate(zip(a, b, strict=True)):
++        missing = set(range(len(a))) - {i} - x - y
++        if len(missing) == 1:
++            lost.update(missing)
++    return lost
++
++
++def advice(a, b):
++    site = choose(a, b)
++    isolated = sole((a, b))
++    before = score(a, b, set())
++    after = score(a, b, {site})
++    return {
++        "site": site if after[2] > before[2] else None,
++        "if_one_required": site,
++        "investigate_roof_link": max(range(len(a)), key=lambda i: isolated[i])
++        if isolated
++        else None,
++        "sole_misses_by_site": dict(isolated),
++        "extra_complete_in_drill": after[0] - before[0],
++        "extra_receipts_in_drill": after[2] - before[2],
++    }
++
++
++if __name__ == "__main__":
++    print(json.dumps(advice(*read_drill(Path(sys.argv[1])))))
+diff --git a/tools/coverage/fallback.py b/tools/coverage/fallback.py
+new file mode 100644
+index 0000000..e206508
+--- /dev/null
++++ b/tools/coverage/fallback.py
+@@ -0,0 +1,181 @@
++"""Matched indoor and wired roof delivery on Berkeley housing draws."""
++
++import csv
++import json
++import random
++import sys
++from concurrent.futures import ThreadPoolExecutor
++from itertools import product
++from pathlib import Path
++
++from berkeley import load
++from display_site import choose, masks, score
++from houses import trial
++from link_budget import network
++
++
++def decode(raw, n):
++    retry = {}
++    seen = [{} for _ in range(n)]
++    orig = {}
++    for line in raw.splitlines():
++        fields = line.split()
++        if not fields:
++            continue
++        if fields[0] == "retry":
++            retry[int(fields[1])] = int(fields[2])
++        elif fields[0] == "origin":
++            k, i, t = map(int, fields[1:])
++            if k not in retry:
++                orig[k] = (i, t)
++            else:
++                assert orig[retry[k]][0] == i
++        elif fields[0] == "arrival":
++            k, i, t = map(int, fields[1:])
++            src, start = orig[retry.get(k, k)]
++            if i % n != src:
++                seen[src].setdefault(i, t - start)
++    stats = json.loads(raw.split("MCRS_REPORT ")[1].splitlines()[0])
++    assert sorted(i for i, t in orig.values()) == list(range(n))
++    assert stats["sent"] == n + len(retry)
++    return {
++        "seen": seen,
++        "errors": stats["errors"],
++        "ms": sum(x["tx_ms"] for x in stats["boards"]),
++        "retries": len(retry),
++        "drops": stats["source_drops"],
++        "tx": stats["tx"],
++        "rf": json.loads(raw.split("MCRS_RF ")[1].splitlines()[0]),
++    }
++
++
++def evaluate(job):
++    exe, root, n, seed = job
++    rng = random.Random(seed + 133337)
++    weak = rng.randrange(n)
++    outage = rng.randrange(n)
++    edges = network(root, n, seed, "high_tx")
++
++    def radio(data, air, mode, noise):
++        options = {
++            "MCRS_RETRY": "" if mode == "stock" else "echo",
++            "MCRS_RF": f"{noise} 6 1 4 3 0 5",
++            "MCRS_LENGTHS": "32",
++        }
++        return decode(
++            trial(
++                (
++                    exe,
++                    n,
++                    "berkeley",
++                    air,
++                    "random",
++                    "cpp" if mode.startswith("stock") else "off",
++                ),
++                data,
++                options,
++                capture=True,
++            ),
++            n,
++        )
++
++    cases = {}
++    for name in ["ordinary", "shielded", "outage", "noisy"]:
++        extra = 18 if name == "shielded" else 0
++        noise = -109 if name == "noisy" else -115
++        data = []
++        for row in edges.splitlines():
++            i, j, x, y = map(int, row.split())
++            if name == "outage" and n + outage in (i, j):
++                continue
++            loss = extra if weak in (i, j) else 0
++            data.append(f"{i} {j} {max(-159, x - loss)} {max(-159, y - loss)}\n")
++        data = "".join(data)
++        train = (
++            cases["ordinary"]["calibration"]
++            if name == "outage"
++            else radio(data, seed + 100000, "best", noise)
++        )
++        cases[name] = dict(
++            calibration=train,
++            **{
++                m: radio(data, seed + 200000, m, noise)
++                for m in ("stock", "stock_retry", "best")
++            },
++        )
++    return {"n": n, "seed": seed, "weak": weak, "outage": outage, "cases": cases}
++
++
++def analyze(item):
++    n = item["n"]
++    for name, r in item["cases"].items():
++        target = choose(*masks(r["calibration"]["seen"]))
++        for key, arm, sites in (
++            ("stock", "stock", set()),
++            ("stock_retry", "stock_retry", set()),
++            ("best", "best", set()),
++            ("best", "one", {target}),
++            ("best", "all", set(range(n))),
++            ("best", "random", None),
++        ):
++            window = r[key]
++            a, b = masks(window["seen"])
++            if sites is None:
++                metrics = [
++                    sum(col) / n
++                    for col in zip(*(score(a, b, {i}) for i in range(n)), strict=True)
++                ]
++            else:
++                metrics = score(a, b, sites)
++            yield [
++                n,
++                item["seed"],
++                name,
++                arm,
++                target,
++                item["weak"],
++                item["outage"],
++                *metrics,
++                window["ms"],
++                window["retries"],
++                window["drops"],
++            ]
++
++
++if __name__ == "__main__":
++    exe, root, folder = sys.argv[1:]
++    root = Path(root)
++    out = Path(folder)
++    out.mkdir(exist_ok=True)
++    sites, _ = load(root)
++    assert len(sites) == 1219 and sites[:, 2].sum() == 52331
++    with (
++        (out / "traces.jsonl").open("x") as log,
++        (out / "runs.csv").open("x") as results,
++        ThreadPoolExecutor(6) as pool,
++    ):
++        w = csv.writer(results)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "scenario",
++                "arm",
++                "target",
++                "weak",
++                "outage",
++                "full",
++                "worst",
++                "hits",
++                "none",
++                "ms",
++                "retries",
++                "drops",
++            ]
++        )
++        for item in pool.map(
++            evaluate, product([exe], [root], [8, 16, 24, 32, 40], range(27100, 27124))
++        ):
++            print(json.dumps(item, separators=(",", ":")), file=log, flush=True)
++            w.writerows(analyze(item))
++            results.flush()
+diff --git a/tools/coverage/fallback_audit.py b/tools/coverage/fallback_audit.py
+new file mode 100644
+index 0000000..15cfb8e
+--- /dev/null
++++ b/tools/coverage/fallback_audit.py
+@@ -0,0 +1,55 @@
++"""Separate repeated weak destinations from isolated events and audit air costs."""
++
++import csv
++import json
++import sys
++from pathlib import Path
++
++from display_site import advice, masks, sole
++
++
++def audit(path):
++    with (path / "audit.csv").open("w") as f, (path / "traces.jsonl").open() as log:
++        w = csv.writer(f)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "scenario",
++                "sole",
++                "repeated_at_same_site",
++                "sole_at_prior_top",
++                "prior_top",
++                "no_evidence",
++                "calibration_ms",
++                "calibration_errors",
++                "mcrs_errors",
++            ]
++        )
++        for line in log:
++            r = json.loads(line)
++            for name, case in r["cases"].items():
++                drill = case["calibration"]
++                earlier = masks(drill["seen"])
++                current = masks(case["best"]["seen"])
++                a, b = sole(earlier), sole(current)
++                top = max(range(r["n"]), key=lambda i: a[i]) if a else -1
++                w.writerow(
++                    [
++                        r["n"],
++                        r["seed"],
++                        name,
++                        b.total(),
++                        sum(v for j, v in b.items() if a[j]),
++                        b[top],
++                        top,
++                        int(advice(*earlier)["site"] is None),
++                        drill["ms"],
++                        drill["errors"],
++                        case["best"]["errors"],
++                    ]
++                )
++
++
++if __name__ == "__main__":
++    audit(Path(sys.argv[1]))
+diff --git a/tools/coverage/fallback_summary.py b/tools/coverage/fallback_summary.py
+new file mode 100644
+index 0000000..6f3097d
+--- /dev/null
++++ b/tools/coverage/fallback_summary.py
+@@ -0,0 +1,138 @@
++"""Paired per-seed summaries. Cluster resampling retains nested sizes."""
++
++import csv
++import json
++import sys
++from collections import defaultdict
++from pathlib import Path
++
++import numpy as np
++from display_site import masks
++from fallback import analyze
++
++
++def summarize(path):
++    groups = defaultdict(dict)
++    extra = defaultdict(list)
++    with (path / "traces.jsonl").open() as f:
++        for line in f:
++            x = json.loads(line)
++            for (
++                n,
++                seed,
++                case,
++                arm,
++                target,
++                weak,
++                outage,
++                full,
++                worst,
++                hits,
++                none,
++                ms,
++                retries,
++                drops,
++            ) in analyze(x):
++                for size in (n, 0):
++                    groups[case, size, arm][seed, n] = np.array(
++                        [
++                            100 * full / n,
++                            100 * worst / (n - 1),
++                            100 * hits / n / (n - 1),
++                            ms / n / 1000,
++                            n - full,
++                            none,
++                            ms / 1000,
++                            retries,
++                            drops,
++                        ]
++                    )
++                if arm == "one":
++                    a, b = masks(x["cases"][case]["best"]["seen"])
++                    # Even perfect local access at all homes cannot fix these.
++                    for i, (indoor, roof) in enumerate(zip(a, b, strict=True)):
++                        missing = set(range(n)) - {i} - indoor
++                        if not missing:
++                            continue
++                        if not (indoor | roof):
++                            kind = "no_other_home"
++                        elif len(missing - roof) == 1:
++                            kind = "single_miss_both"
++                        elif missing - roof:
++                            kind = "multi_miss_both"
++                        elif len(missing) > 1:
++                            kind = "multiple_local"
++                        elif target in missing:
++                            kind = "rescued"
++                        else:
++                            kind = "other_local"
++                        extra[case].append(kind)
++    with (path / "summary.csv").open("w") as f:
++        w = csv.writer(f)
++        w.writerow(
++            [
++                "scenario",
++                "n",
++                "arm",
++                "full_pct",
++                "worst_pct",
++                "reach_pct",
++                "sec_per_original",
++                "incomplete",
++                "no_recipient",
++                "seconds",
++                "retries",
++                "drops",
++                "paired_delta",
++                "lo",
++                "hi",
++                "wins",
++                "losses",
++            ]
++        )
++        for (case, size, arm), rows in sorted(groups.items()):
++            vals = np.array(list(rows.values()))
++            ref = groups[case, size, "best"]
++            delta = np.array([row[0] - ref[key][0] for key, row in rows.items()])
++            clusters = defaultdict(list)
++            for (s, n), v in zip(rows, delta, strict=True):
++                clusters[s].append(v)
++            assert set(clusters) == set(range(27100, 27124)) and all(
++                len(c) == (1 if size else 5) for c in clusters.values()
++            )
++            means = [np.mean(x) for x in clusters.values()]
++            ci = np.percentile(
++                np.random.default_rng(377)
++                .choice(means, (10000, len(means)))
++                .mean(axis=1),
++                [2.5, 97.5],
++            )
++            w.writerow(
++                [
++                    case,
++                    size,
++                    arm,
++                    *np.round(vals[:, :4].mean(axis=0), 4),
++                    *np.round(vals[:, 4:].sum(axis=0), 4),
++                    *np.round([delta.mean(), *ci], 4),
++                    sum(delta > 0),
++                    sum(delta < 0),
++                ]
++            )
++    with (path / "failures.csv").open("w") as f:
++        w = csv.writer(f)
++        names = [
++            "no_other_home",
++            "single_miss_both",
++            "multi_miss_both",
++            "multiple_local",
++            "rescued",
++            "other_local",
++        ]
++        w.writerow(["scenario", *names])
++        for k, v in extra.items():
++            w.writerow([k, *[v.count(name) for name in names]])
++
++
++if __name__ == "__main__":
++    summarize(Path(sys.argv[1]))
+diff --git a/tools/coverage/houses.py b/tools/coverage/houses.py
+index a5d9b26..f3b59ec 100644
+--- a/tools/coverage/houses.py
++++ b/tools/coverage/houses.py
+@@ -56,7 +56,15 @@ def edges(g, n, seed):
+     return "".join(out)
+ 
+ 
+-def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=False):
++def trial(
++    args,
++    custom_edges=None,
++    overrides=None,
++    roof_origin=False,
++    diversity=False,
++    *,
++    capture=False,
++):
+     exe, n, g, seed, pace, mode = args
+     env = {
+         k: v
+@@ -113,6 +121,8 @@ def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=
+             env=env,
+             text=True,
+         )
++    if capture:
++        return raw
+     retries = {}
+     origins = {}
+     seen = {}
+diff --git a/tools/coverage/interference.py b/tools/coverage/interference.py
+new file mode 100644
+index 0000000..c84266a
+--- /dev/null
++++ b/tools/coverage/interference.py
+@@ -0,0 +1,235 @@
++"""Matched host-only interference sensitivity study. Powers and rates are scenarios."""
++
++import csv
++import sys
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import numpy as np
++from berkeley import locations
++from display_site import masks, score
++from fallback import decode
++from houses import trial
++from link_budget import network
++
++
++def trace(root, n, seed, seconds, scale, f, extra=None):
++    rng = np.random.default_rng(seed + 902100)
++    x, y, _ = locations(root, seed, n)
++    u, v, _ = locations(root, seed + 501000, 6)
++    extra_rng = np.random.default_rng(seed + 780901)
++    count = 2 * n + int(extra is not None)
++    end = int(seconds * 1000)
++    records = []
++    sources = []
++    for j in range(6):
++        km = np.maximum(0.05, 0.01508 * np.hypot(x - u[j], y - v[j]))
++        p = (
++            [22, 20, 17, 14, 20, 17][j]
++            - 132.41
++            - 32 * np.log10(km)
++            + rng.normal(0, 6, n)
++        )
++        power = np.concatenate([p - 10, p + 1])
++        if extra is not None:
++            # Independent scatter for the added roof; preserve the original
++            # sites and common source timing exactly.
++            distance = max(0.05, 0.01508 * np.hypot(extra[0] - u[j], extra[1] - v[j]))
++            ext = (
++                [22, 20, 17, 14, 20, 17][j]
++                - 132.41
++                - 32 * np.log10(distance)
++                + extra_rng.normal(0, 6)
++                + 1
++            )
++            power = np.append(power, ext)
++        cad = (power >= -120) & (j < 3)
++        mw = np.where(power >= -140, 10 ** (power / 10), 0)
++        t = 0
++        while True:
++            t += max(1, int(rng.exponential(20000 / scale)))
++            if t >= end:
++                break
++            start = t
++            for _ in range(1 if j < 3 else int(min(20, rng.geometric(0.24)))):
++                if start >= end:
++                    break
++                length = int(rng.integers(50, 401) if j < 3 else rng.integers(3, 41))
++                records.extend([(start, j, 1), (min(end, start + length), j, -1)])
++                start += length + int(rng.integers(2, 80))
++
++        sources.append((mw, cad))
++    active = np.zeros(6, int)
++    prev = np.zeros(count)
++    busy = np.zeros(count, bool)
++    last = 0
++    duty = np.zeros(count)
++    from itertools import groupby
++
++    for t, group in groupby(sorted(records), lambda x: x[0]):
++        duty += (t - last) * (prev >= 1e-12)
++        last = t
++        for _, j, delta in group:
++            active[j] += delta
++        power = active @ np.array([s[0] for s in sources])
++        flag = (active @ np.array([s[1] for s in sources])) > 0
++        for i in np.flatnonzero((power != prev) | (flag != busy)):
++            f.write(f"{t} {i} {power[i]:.10g} {int(flag[i])}\n")
++        prev, busy = power, flag
++    assert not active.any()
++    return np.mean(duty[:n]) / end, np.mean(duty[n : 2 * n]) / end
++
++
++def run(job):
++    exe, root, n, seed, pace, mode = job
++    sec = n * (30 if pace == "quiet" else 5)
++    loss = 20 if mode == "legacy" else 0
++    bg = 20 if mode in ["legacy", "zero"] else 0
++    scan = 5 if mode in ["legacy", "zero", "clean", "local5"] else 21
++    case = {"walls": "high_indoor", "lower": "default", "noise": "high_loud"}.get(
++        mode, "high_tx"
++    )
++    opts = {
++        "MCRS_SIM": f"{2 * n} {2 * n} {sec} {sec} {loss} 30 0 {seed + 200000} {n} 100 500 0 1 0 0 48 0 0",
++        "MCRS_RF": f"{'-109' if mode == 'noise' else '-115'} 6 1 4 3 0 5",
++        "MCRS_RETRY": "echo",
++        "MCRS_LENGTHS": "32",
++        "MCRS_CHANNEL": f"3 3 {bg} 1",
++        "MCRS_SCAN": str(scan),
++    }
++    if mode == "sense8":
++        opts["MCRS_CHANNEL"] = "8 3 0 1"
++    if mode == "hold3":
++        opts["MCRS_RF"] = "-115 6 3 4 3 0 5"
++    if mode == "hold0":
++        opts["MCRS_RF"] = "-115 6 0 4 3 0 5"
++    if mode == "acq3":
++        opts["MCRS_RF"] = "-115 3 1 4 3 0 5"
++    if mode == "static":
++        opts["MCRS_CHANNEL"] = "3 0 0 1"
++        opts["MCRS_RF"] = "-115 6 1 4 0 0 5"
++    edges = network(root, n, seed, case)
++    if mode == "slope":
++        from berkeley import terrain
++
++        x, y, _ = locations(root, seed, n)
++        a, b, m, bias = terrain(root, n, seed)
++        i, j = a % n, b % n
++        km = np.maximum(0.025, 0.01508 * np.hypot(x[i] - x[j], y[i] - y[j]))
++        mean = (
++            m
++            + 122.5
++            - 132.41
++            + 16.2 * np.log10(km)
++            + np.where(a < n, 0, 1)
++            + np.where(b < n, 0, 1)
++        )
++        f = np.maximum(-159, np.rint(mean + np.where(a < n, 14, 22) + bias)).astype(int)
++        g = np.maximum(-159, np.rint(mean + np.where(b < n, 14, 22) - bias)).astype(int)
++        edges = "".join(
++            f"{i} {j} {u} {v}\n"
++            for i, j, u, v in zip(a, b, f, g, strict=True)
++            if max(u, v) >= -140
++        )
++    with tempfile.NamedTemporaryFile("w") as f:
++        duty = [0, 0]
++        if mode not in ["legacy", "zero", "clean", "scan"]:
++            duty = trace(root, n, seed, sec + 30, 4 if mode == "heavy" else 1, f)
++            f.flush()
++            opts["MCRS_EXTERNAL"] = f.name
++        rows = []
++        for arm in ["off", "cpp"]:
++            raw = trial(
++                (exe, n, "berkeley", seed + 200000, pace, arm),
++                edges,
++                opts,
++                capture=True,
++            )
++            d = decode(raw, n)
++            a, b = masks(d["seen"])
++            yieldrow = [
++                n,
++                seed,
++                pace,
++                arm,
++                mode,
++                *score(a, b, set()),
++                d["ms"],
++                d["retries"],
++                d["errors"],
++                *duty,
++            ]
++            rows.append(yieldrow)
++        return rows
++
++
++if __name__ == "__main__":
++    exe, root, path = sys.argv[1:4]
++    root = Path(root)
++    with open(path) as f:
++        seeds = [
++            int(r["seed"])
++            for r in csv.DictReader(f)
++            if r["n"] == "40" and r["pace"] == "quiet" and r["arm"] == "mcrs_retry"
++        ]
++    assert len(set(seeds)) == len(seeds) == 20
++    jobs = [
++        (exe, root, 40, s, "quiet", m)
++        for s in seeds
++        for m in [
++            "legacy",
++            "zero",
++            "clean",
++            "scan",
++            "local5",
++            "local",
++            "heavy",
++            "walls",
++            "lower",
++            "noise",
++        ]
++    ]
++    jobs.extend(
++        (exe, root, n, s, "random", m)
++        for n in [8, 24, 40]
++        for s in range(780100, 780120)
++        for m in ["legacy", "scan", "local", "heavy"]
++    )
++    if sys.argv[4:] == ["sensitivity"]:
++        jobs = [
++            (exe, root, 40, s, pace, m)
++            for pace, ss in [("quiet", seeds), ("random", range(780100, 780120))]
++            for s in ss
++            for m in ["sense8", "hold3", "hold0", "acq3", "static", "slope"]
++        ]
++    if sys.argv[4:] == ["fresh"]:
++        jobs = [
++            (exe, root, n, s, "random", m)
++            for n in [8, 24, 40]
++            for s in range(780100, 780120)
++            for m in ["lower", "noise", "walls", "local5"]
++        ]
++    with ThreadPoolExecutor(6) as pool:
++        w = csv.writer(sys.stdout)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "pace",
++                "arm",
++                "mode",
++                "full",
++                "worst",
++                "hits",
++                "none",
++                "ms",
++                "retries",
++                "errors",
++                "indoor120",
++                "roof120",
++            ]
++        )
++        for rows in pool.map(run, jobs):
++            w.writerows(rows)
++            sys.stdout.flush()
+diff --git a/tools/coverage/outage_siting.py b/tools/coverage/outage_siting.py
+new file mode 100644
+index 0000000..b7eac32
+--- /dev/null
++++ b/tools/coverage/outage_siting.py
+@@ -0,0 +1,249 @@
++"""Optional extra roof selected against single-roof outages before evaluation."""
++
++import csv
++import random
++import sys
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++from functools import lru_cache
++from itertools import product
++from pathlib import Path
++
++import numpy as np
++from berkeley import locations, terrain
++from display_site import masks, score
++from fallback import decode
++from houses import trial
++from interference import trace
++from link_budget import network
++from path_repair import SIZES, environment
++
++ARMS = ("stock_echo", "best_two", "wire_three", "random_roof", "planned_roof")
++CASES = ("ordinary", "outage", "joint")
++
++
++def planning_matrix(root, n, seed):
++    size = n + 20
++    a, b, mean, _ = terrain(root, size, seed, True)
++    # Already includes -10 per indoor endpoint; restore reference anchor only.
++    net = mean + 122.5 - 132.41 + (a >= size).astype(int) + (b >= size).astype(int)
++    power = net + np.where(a < size, 14, 22)
++    m = np.full((2 * size, 2 * size), -180.0)
++    m[a, b] = power
++    m[b, a] = power
++    np.fill_diagonal(m, 0)
++    return m
++
++
++def per_home_values(matrix, n):
++    """Average bidirectional margin under every existing own-roof failure."""
++    # first n endpoints clients; remaining n+1 roofs
++    a = matrix[:n, n:]
++    r = matrix[n:, n:]
++    client = matrix[:n, :n]
++    row_values = []
++    for i in range(n):
++        roofs = np.arange(n + 1) != i
++        # Link bottlenecks over every path between the surviving roofs.
++        rr = r[np.ix_(roofs, roofs)].copy()
++        for k in range(n):
++            rr = np.maximum(rr, np.minimum(rr[:, k, None], rr[k, None, :]))
++        ar = a[:, roofs]
++        # Stress one shielded client; no knowledge of which site is weak in evaluation.
++        reach = np.max(np.minimum(ar[i, :, None] - 18, rr), axis=0)
++        dest = np.max(np.minimum(reach[None, :], ar), axis=1)
++        dest = np.maximum(dest, client[i] - 18)
++        margins = np.delete(dest, i)
++        # Saturate strong paths so a good link cannot compensate for a bad one.
++        row_values.append(np.clip(margins + 128, 0, 18).mean())
++    return np.array(row_values)
++
++
++def value(matrix, n):
++    rows = per_home_values(matrix, n)
++    return np.mean(rows), np.min(rows)
++
++
++@lru_cache(maxsize=64)
++def candidate_values(root, n, seed):
++    m = planning_matrix(root, n, seed)
++    size = n + 20
++    common = list(range(n)) + list(range(size, size + n))
++    vals = []
++    for k in range(20):
++        ids = common + [size + n + k]
++        vals.append(per_home_values(m[np.ix_(ids, ids)], n))
++    return np.array(vals)
++
++
++def select(root, n, seed, target=None):
++    values = candidate_values(root, n, seed)
++    vals = [(row.mean(), row.min()) for row in values]
++    # Optimize the average weak-home outage margin across unknown weak sites.
++    # Secondary tie break: worst of those sites.
++    chosen = max(
++        range(20),
++        key=lambda k: vals[k] if target is None else (values[k, target], *vals[k]),
++    )
++    return chosen, vals[chosen]
++
++
++def extra_links(root, n, seed, candidate, loss, cut):
++    size = n + 20
++    other = size + n + candidate
++    remap = {
++        **{j: j for j in range(n)},
++        **{size + j: n + j for j in range(n)},
++        other: 2 * n,
++    }
++    data = []
++    for line in network(root, size, seed, "high_tx").splitlines():
++        a, b, x, y = map(int, line.split())
++        if other not in (a, b) or a not in remap or b not in remap:
++            continue
++        a, b = remap[a], remap[b]
++        if cut in (a, b):
++            continue
++        ex = (loss[a] if a < n else 0) + (loss[b] if b < n else 0)
++        data.append(f"{a} {b} {max(-159, x - ex)} {max(-159, y - ex)}\n")
++    return "".join(data)
++
++
++def run(job):
++    exe, root, n, seed, case, *arms = job
++    edges, weak, cut, loss = environment(root, n, seed, case)
++    selected, val = select(root, n, seed)
++    # Optional pre-outage estimate of wall loss, with independent 6 dB error.
++    # Neither the evaluation outage nor any receipt is used by selection.
++    inferred = int(
++        np.argmax(np.array(loss) + np.random.default_rng(seed + 92021).normal(0, 6, n))
++    )
++    target, _ = (
++        select(root, n, seed, inferred)
++        if any("targeted" in a for a in arms)
++        else (-1, None)
++    )
++    random_roof = random.Random(seed + 38501).randrange(20)
++    x, y, _ = locations(root, seed, n + 20)
++    out = []
++    for arm in arms or ARMS:
++        cand = (
++            target
++            if arm in ("targeted_roof", "stock_targeted")
++            else selected
++            if arm in ("planned_roof", "stock_planned")
++            else random_roof
++            if arm == "random_roof"
++            else None
++        )
++        extra = (x[n + cand], y[n + cand]) if cand is not None else None
++        count = 2 * n + int(extra is not None)
++        with (
++            tempfile.TemporaryFile(mode="w+") as tracefile,
++            tempfile.NamedTemporaryFile("w") as f,
++        ):
++            trace(
++                root, n, seed, 5 * n + 30, 4 if case == "joint" else 1, tracefile, extra
++            )
++            tracefile.seek(0)
++            for line in tracefile:
++                t, i, p, cad = line.split()
++                i, p = int(i), float(p)
++                if i < n:
++                    p *= 10 ** (-loss[i] / 10)
++                    if p < 1e-12:
++                        cad = "0"
++                f.write(f"{t} {i} {p:.10g} {cad}\n")
++            f.flush()
++            opts = {
++                "MCRS_SIM": f"{count} {count} {5 * n} {5 * n} 0 30 0 {seed + 200000} {n} 100 500 0 1 0 0 48 0 0",
++                "MCRS_RELAYS": " ".join(map(str, range(n, count))),
++                "MCRS_RF": "-115 6 1 4 3 0 5",
++                "MCRS_CHANNEL": "3 3 0 1",
++                "MCRS_EXTERNAL": f.name,
++                "MCRS_LENGTHS": "32",
++                "MCRS_SCAN": "21",
++                "MCRS_RETRY": "echo" if arm in ("stock_echo", "best_two") else "path3",
++            }
++            if arm == "best_two":
++                opts["WHY_TWO"] = "1"
++            data = (
++                edges + extra_links(root, n, seed, cand, loss, cut)
++                if cand is not None
++                else edges
++            )
++            raw = trial(
++                (
++                    exe,
++                    n,
++                    "berkeley",
++                    seed + 200000,
++                    "random",
++                    "cpp" if arm.startswith("stock") else "off",
++                ),
++                data,
++                opts,
++                capture=True,
++            )
++        d = decode(raw, n)
++        indoor, roof = masks(d["seen"])
++        out.append(
++            [
++                n,
++                seed,
++                case,
++                arm,
++                weak,
++                cut,
++                *score(indoor, roof, set()),
++                d["ms"],
++                d["retries"],
++                d["errors"],
++                d["drops"],
++                sum(weak in a for a in indoor),
++                len(indoor[weak]),
++                cand if cand is not None else -1,
++                *val,
++                *([inferred] if any("targeted" in a for a in arms) else []),
++            ]
++        )
++    return out
++
++
++if __name__ == "__main__":
++    exe, root, start, count = sys.argv[1:5]
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "n",
++            "seed",
++            "case",
++            "arm",
++            "weak",
++            "cut",
++            "full",
++            "worst",
++            "hits",
++            "none",
++            "ms",
++            "retries",
++            "errors",
++            "drops",
++            "weak_received",
++            "weak_sent",
++            "candidate",
++            "plan_mean",
++            "plan_min",
++            *(["inferred"] if any("targeted" in a for a in sys.argv[5:]) else []),
++        ]
++    )
++    cases = ("shielded", "joint") if "--survey" in sys.argv[5:] else CASES
++    arms = [a for a in sys.argv[5:] if a != "--survey"]
++    jobs = [
++        (exe, Path(root), n, s, c, *arms)
++        for n, s, c in product(SIZES, range(int(start), int(start) + int(count)), cases)
++    ]
++    with ThreadPoolExecutor(4) as pool:
++        for rows in pool.map(run, jobs):
++            w.writerows(rows)
++            sys.stdout.flush()
+diff --git a/tools/coverage/path_repair.py b/tools/coverage/path_repair.py
+new file mode 100644
+index 0000000..2e99759
+--- /dev/null
++++ b/tools/coverage/path_repair.py
+@@ -0,0 +1,148 @@
++"""Matched Berkeley host simulation of bounded path-evidence repairs."""
++
++import csv
++import random
++import sys
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++from itertools import product
++from pathlib import Path
++
++from display_site import masks, score
++from fallback import decode
++from houses import trial
++from interference import trace
++from link_budget import network
++
++SIZES = (8, 16, 24, 32, 40)
++ARMS = ("stock_echo", "stock_two", "best_two", "wire_two", "wire_three")
++CASES = ("ordinary", "shielded", "outage", "joint")
++
++
++def environment(root, n, seed, case):
++    rng = random.Random(seed + 87421)
++    weak, outage = rng.randrange(n), rng.randrange(n)
++    loss = [0] * n
++    if case in ("shielded", "joint"):
++        loss = [rng.randrange(9) for _ in range(n)]
++        loss[weak] += 18
++    cut = (
++        n + (weak if case == "joint" else outage) if case in ("outage", "joint") else -1
++    )
++    edges = []
++    for row in network(root, n, seed, "high_tx").splitlines():
++        i, j, x, y = map(int, row.split())
++        if cut in (i, j):
++            continue
++        extra = (loss[i] if i < n else 0) + (loss[j] if j < n else 0)
++        edges.append(f"{i} {j} {max(-159, x - extra)} {max(-159, y - extra)}\n")
++    return "".join(edges), weak, cut, loss
++
++
++def run(job):
++    exe, root, n, seed, case, *arms = job
++    edges, weak, cut, loss = environment(root, n, seed, case)
++    # Trace generator models synthetic bursts, which are attenuated behind walls.
++    with (
++        tempfile.TemporaryFile(mode="w+") as tracefile,
++        tempfile.NamedTemporaryFile("w") as f,
++    ):
++        trace(root, n, seed, 5 * n + 30, 4 if case == "joint" else 1, tracefile)
++        tracefile.seek(0)
++        for line in tracefile:
++            t, i, p, cad = line.split()
++            i, p = int(i), float(p)
++            if i < n:
++                p *= 10 ** (-loss[i] / 10)
++                if p < 1e-12:
++                    cad = "0"
++            f.write(f"{t} {i} {p:.10g} {cad}\n")
++        f.flush()
++        opts = {
++            "MCRS_SIM": f"{2 * n} {2 * n} {5 * n} {5 * n} 0 30 0 {seed + 200000} {n} 100 500 0 1 0 0 48 0 0",
++            "MCRS_RF": "-115 6 1 4 3 0 5",
++            "MCRS_CHANNEL": "3 3 0 1",
++            "MCRS_EXTERNAL": f.name,
++            "MCRS_LENGTHS": "32",
++            "MCRS_SCAN": "21",
++        }
++        out = []
++        for arm in arms or ARMS:
++            options = dict(
++                opts,
++                MCRS_RETRY={
++                    "wire_two": "path",
++                    "wire_three": "path3",
++                    "stock_three": "path3",
++                }.get(arm, "echo"),
++            )
++            if arm.endswith("_two") and arm != "wire_two":
++                options["WHY_TWO"] = "1"
++            raw = trial(
++                (
++                    exe,
++                    n,
++                    "berkeley",
++                    seed + 200000,
++                    "random",
++                    "cpp" if arm.startswith("stock") else "off",
++                ),
++                edges,
++                options,
++                capture=True,
++            )
++            result = decode(raw, n)
++            indoor, roof = masks(result["seen"])
++            weak_received = sum(weak in a for a in indoor)
++            weak_sent = len(indoor[weak])
++            out.append(
++                [
++                    n,
++                    seed,
++                    case,
++                    arm,
++                    weak,
++                    cut,
++                    *score(indoor, roof, set()),
++                    result["ms"],
++                    result["retries"],
++                    result["errors"],
++                    result["drops"],
++                    weak_received,
++                    weak_sent,
++                ]
++            )
++    return out
++
++
++if __name__ == "__main__":
++    exe, root, start, count = sys.argv[1:5]
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "n",
++            "seed",
++            "case",
++            "arm",
++            "weak",
++            "cut",
++            "full",
++            "worst",
++            "hits",
++            "none",
++            "ms",
++            "retries",
++            "errors",
++            "drops",
++            "weak_received",
++            "weak_sent",
++        ]
++    )
++    jobs = [
++        (exe, Path(root), n, s, c, *sys.argv[5:])
++        for n, s, c in product(SIZES, range(int(start), int(start) + int(count)), CASES)
++    ]
++    with ThreadPoolExecutor(6) as pool:
++        for rows in pool.map(run, jobs):
++            w.writerows(rows)
++            sys.stdout.flush()
+diff --git a/tools/coverage/preamble_probe.py b/tools/coverage/preamble_probe.py
+new file mode 100644
+index 0000000..95da94b
+--- /dev/null
++++ b/tools/coverage/preamble_probe.py
+@@ -0,0 +1,79 @@
++"""Desired-bin persistence diagnostic. No actual SX1262 detector is claimed."""
++
++import csv
++import sys
++
++import numpy as np
++from chirps import REF, M, chirp
++
++
++def probe(sir, snr, delay, kind, seed):
++    rng = np.random.default_rng(seed)
++    count = 128
++    t = np.arange(8 * M)
++    shift = delay * M + rng.uniform(0, M, (count, 1))
++    u = t - shift
++    df = rng.uniform(-4552.625, 4552.625, (count, 1)) / 62500
++    bins = rng.integers(M, size=(count, 10))
++    which = (
++        0
++        if kind == "preamble"
++        else np.take_along_axis(bins, np.floor(u / M).astype(int), axis=1)
++    )
++    z = (
++        (u >= 0)
++        * chirp(u + which)
++        * np.exp(2j * np.pi * (df * t + rng.random((count, 1))))
++    )
++    a = (
++        REF[t % M]
++        + z * 10 ** (-sir / 20)
++        + (rng.normal(size=z.shape) + 1j * rng.normal(size=z.shape))
++        * 10 ** (-snr / 20)
++        / np.sqrt(2)
++    )
++    est = np.abs(np.fft.fft(a.reshape(count, 8, M) * REF.conj(), axis=-1)).argmax(-1)
++    return np.array(
++        [
++            np.any(
++                np.all(
++                    np.lib.stride_tricks.sliding_window_view(est == 0, k, axis=1),
++                    axis=-1,
++                ),
++                axis=1,
++            ).sum()
++            for k in [4, 6, 8]
++        ]
++    )
++
++
++if __name__ == "__main__":
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "interferer",
++            "sir",
++            "snr",
++            "delay_symbols_plus_uniform",
++            "trials",
++            "four",
++            "six",
++            "eight",
++        ]
++    )
++    for kind in ["preamble", "payload"]:
++        for sir in [-6, -3, 0, 3, 6]:
++            for snr in [-6, 3]:
++                for d in [0, 2, 4, 6, 8]:
++                    w.writerow(
++                        [
++                            kind,
++                            sir,
++                            snr,
++                            d,
++                            1024,
++                            *sum(
++                                probe(sir, snr, d, kind, 415500 + j) for j in range(8)
++                            ),
++                        ]
++                    )
+diff --git a/tools/coverage/test_fallback.py b/tools/coverage/test_fallback.py
+new file mode 100644
+index 0000000..242174e
+--- /dev/null
++++ b/tools/coverage/test_fallback.py
+@@ -0,0 +1,57 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from display_site import advice, choose, masks, read_drill, score
++from fallback import decode
++
++
++class Display(unittest.TestCase):
++    def test_drill(self):
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / "drill.csv"
++            rows = ["source,receiver,indoor_ms,roof_ms"]
++            for i in range(8):
++                for j in range(8):
++                    if i != j:
++                        rows.append(
++                            f"{i},{j}," + ("30001" if j == 2 else "30000") + ",29500"
++                        )
++            path.write_text("\n".join(rows))
++            a, b = read_drill(path)
++            self.assertEqual(choose(a, b), 2)
++            self.assertEqual(score(a, b, {2}), (8, 7, 56, 0))
++            self.assertEqual(advice(a, b)["extra_complete_in_drill"], 7)
++            path.write_text("\n".join(rows[:-1]))
++            with self.assertRaises(ValueError):
++                read_drill(path)
++
++    def test_late(self):
++        a, b = masks([{"3": 29501, "0": 1}, {"0": 30000}])
++        self.assertIsNone(advice(a, b)["site"])
++        self.assertEqual(score(a, b, {0, 1}), (1, 0, 1, 1))
++
++    def test_radio_gap(self):
++        indoor = [{1}, {0}, {0, 1}]
++        info = advice(indoor, indoor)
++        self.assertIsNone(info["site"])
++        self.assertEqual(info["investigate_roof_link"], 2)
++        self.assertEqual(info["sole_misses_by_site"], {2: 2})
++
++    def test_priority(self):
++        a = [{1, 2}, set(), set(), set()]
++        b = [{3}, {0}, {0}, {0}]
++        self.assertEqual(choose(a, b), 3)
++
++    def test_retry(self):
++        raw = """origin 1 0 100
++origin 2 1 200
++retry 3 1
++origin 3 0 12100
++arrival 3 1 30101
++arrival 2 2 1100
++MCRS_RF {}
++MCRS_REPORT {"sent":3,"errors":1,"boards":[{"tx_ms":44}],"source_drops":0,"tx":3}"""
++        data = decode(raw, 2)
++        self.assertEqual(data["errors"], 1)
++        self.assertEqual(score(*masks(data["seen"]), {0, 1}), (1, 0, 1, 1))
+diff --git a/tools/coverage/test_path_repair.py b/tools/coverage/test_path_repair.py
+new file mode 100644
+index 0000000..f738da4
+--- /dev/null
++++ b/tools/coverage/test_path_repair.py
+@@ -0,0 +1,39 @@
++import unittest
++from io import StringIO
++from unittest.mock import patch
++
++import numpy as np
++from interference import trace
++from outage_siting import value
++
++
++class PlacementTests(unittest.TestCase):
++    def test_backup_bridges_own_roof_cut(self):
++        matrix = np.full((5, 5), -180.0)
++        np.fill_diagonal(matrix, 0)
++        for i, j, power in [(0, 2, -90), (1, 3, -90), (2, 3, -90)]:
++            matrix[i, j] = matrix[j, i] = power
++        self.assertEqual(value(matrix, 2), (0, 0))
++        for i, j, power in [(0, 4, -92), (1, 4, -95), (2, 4, -95), (3, 4, -95)]:
++            matrix[i, j] = matrix[j, i] = power
++        self.assertEqual(value(matrix, 2), (16.5, 15))
++
++    def test_extra_roof_keeps_original_interference(self):
++        def fake_locations(root, seed, n):
++            return np.arange(n) * 3.2, np.arange(n) * 5.1, None
++
++        with patch("interference.locations", side_effect=fake_locations):
++            for n in (8, 24, 40):
++                a, b = StringIO(), StringIO()
++                da = trace(None, n, 1348, 120, 4, a)
++                db = trace(None, n, 1348, 120, 4, b, (33, 27))
++                old = b.getvalue().splitlines()
++                self.assertEqual(
++                    a.getvalue().splitlines(),
++                    [r for r in old if int(r.split()[1]) < 2 * n],
++                )
++                self.assertEqual(da, db)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/rings/compare.sh b/tools/rings/compare.sh
+index 8f5be46..78c5020 100755
+--- a/tools/rings/compare.sh
++++ b/tools/rings/compare.sh
+@@ -25,6 +25,14 @@ exe=$(python3 -c 'import json,sys
+ [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
+ print(path)' < "$work/build.jsonl")
+ cd "$root"
++if [[ ${1:-} == outage-siting ]]; then shift; python3 tools/coverage/outage_siting.py "$exe" "$@"; exit 0; fi
++if [[ ${1:-} == path-repair ]]; then shift; python3 tools/coverage/path_repair.py "$exe" "$@"; exit 0; fi
++if [[ ${1:-} == interference ]]; then shift; python3 tools/coverage/interference.py "$exe" "$@"; exit 0; fi
++if [[ ${1:-} == fallback ]]; then
++    shift
++    python3 tools/coverage/fallback.py "$exe" "$@"
++    exit 0
++fi
+ if [[ ${1:-} == joint ]]; then
+     shift
+     python3 tools/coverage/joint.py "$exe" "$@"

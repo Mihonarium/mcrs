@@ -18,6 +18,7 @@ pub(super) struct Air {
     // Optional receiver-specific total external power (mW) and CAD flag.
     local: Vec<Vec<(u64, f64, bool)>>,
     changes: Vec<u64>,
+    dwell: u64,
     pub late_lock: bool,
     seed: u64,
     counters: Vec<u64>,
@@ -95,6 +96,7 @@ impl Air {
             background: 0,
             local: vec![Vec::new(); n],
             changes: Vec::new(),
+            dwell: std::env::var("MCRS_DWELL").map_or(0, |x| x.parse().unwrap()),
             late_lock: false,
             seed: seed ^ 0x8f21657aab203a54,
             counters: vec![0; n],
@@ -134,7 +136,18 @@ impl Air {
             (v[k - 1].1, v[k - 1].2)
         }
     }
+    fn switching(&self, t: u64) -> bool {
+        self.dwell > 0 && t >= self.dwell && t % self.dwell < 50
+    }
     pub fn boundary(&self, t: u64) -> u64 {
+        let next = self.energy_boundary(t);
+        if self.dwell == 0 {
+            return next;
+        }
+        let start = t - t % self.dwell;
+        next.min(start + if self.switching(t) { 50 } else { self.dwell })
+    }
+    fn energy_boundary(&self, t: u64) -> u64 {
         if !self.changes.is_empty() {
             return self
                 .changes
@@ -153,7 +166,7 @@ impl Air {
             && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
     }
     pub fn busy(&self, i: usize, now: u64) -> bool {
-        if self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
+        if self.switching(now) || self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
             return true;
         }
         self.signals.iter().any(|s| {
@@ -236,6 +249,10 @@ impl Air {
         } else {
             (0., 0, None)
         };
+        // A retune invalidates the entire in-flight packet including its old preamble.
+        if self.switching(t) {
+            self.signals.clear();
+        }
         let mut total = vec![background; nodes.len()];
         if !self.changes.is_empty() {
             for (i, entry) in total.iter_mut().enumerate() {
@@ -415,6 +432,20 @@ mod tests {
         air.shadow = 0.;
         air.fade = 0.;
         air
+    }
+    #[test]
+    fn switch_cuts_reception() {
+        let mesh = Mesh::new(3, 3, 42, 0);
+        let mut air = model();
+        air.dwell = 10000;
+        assert_eq!(air.boundary(9999), 10000);
+        assert!(air.busy(1, 10001));
+        assert_eq!(air.boundary(10001), 10050);
+        air.begin(0, &[1], 9950);
+        air.step(&mesh.nodes, 9950, 10000);
+        air.step(&mesh.nodes, 10000, 10050);
+        assert!(air.signals.is_empty());
+        assert!(!air.busy(1, 10050));
     }
     fn pair(first: f64, second: f64, delay: u64, fec: u64, step: u64) -> (Vec<usize>, Counts) {
         let mesh = Mesh::new(3, 3, 42, 0);

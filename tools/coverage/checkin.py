@@ -20,8 +20,8 @@ def unique_names(pairs):
 
 
 def plan(roster, message, replies=False):
-    if not isinstance(roster, dict) or not 1 <= len(roster) <= 32:
-        raise ValueError("Supply a JSON object of 1–32 names and full public keys")
+    if not isinstance(roster, dict) or not 1 <= len(roster) <= 40:
+        raise ValueError("Supply a JSON object of 1–40 names and full public keys")
     if not message.strip() or "\0" in message:
         raise ValueError("Supply nonempty message text on stdin")
     items = {}
@@ -50,10 +50,21 @@ def plan(roster, message, replies=False):
 
 
 async def deliver(
-    mc, items, rounds=2, spacing=5, wait=30, archive=None, routes=None, pace=None
+    mc,
+    items,
+    rounds=2,
+    spacing=5,
+    wait=30,
+    archive=None,
+    routes=None,
+    pace=None,
+    *,
+    require_reply=False,
 ):
     from meshcore import EventType
 
+    if require_reply and archive is None:
+        raise ValueError("Reply matching requires an inbox archive")
     contacts = [c["public_key"].lower() for c in mc.contacts.values()]
     for prefix, item in items.items():
         if [k for k in contacts if k.startswith(prefix)] != [item["key"]]:
@@ -88,7 +99,7 @@ async def deliver(
             changed.set()
 
     def confirmed(item):
-        return item["reply"] or item["radio"]
+        return item["reply"] or (not require_reply and item["radio"])
 
     def report():
         print(
@@ -165,7 +176,11 @@ async def deliver(
                     break
             if all(confirmed(i) for i in items.values()):
                 break
-        if archive is not None and not all(i["reply"] for i in items.values()):
+        if (
+            archive is not None
+            and not require_reply
+            and not all(i["reply"] for i in items.values())
+        ):
             await asyncio.sleep(wait)
         if routes:
             await routes.finish(mc, items)
@@ -188,6 +203,11 @@ async def main():
         type=Path,
         help="Fetch the radio inbox and archive incoming text in a new private JSONL file",
     )
+    parser.add_argument(
+        "--require-reply",
+        action="store_true",
+        help="Retry recipients missing a matching text reply even after a radio ACK",
+    )
     pacing.add_args(parser)
     parser.add_argument(
         "--routes",
@@ -195,6 +215,8 @@ async def main():
         help="Store local path history and allow changing contact routes on this companion",
     )
     opts = parser.parse_args()
+    if opts.require_reply and not opts.replies:
+        parser.error("--require-reply requires --replies")
     pacing.delay(opts)
     routes = None
     if opts.routes:
@@ -236,7 +258,13 @@ async def main():
             if (await mc.commands.get_contacts()).is_error():
                 raise RuntimeError("Cannot load contacts")
             ok = await deliver(
-                mc, items, opts.rounds, archive=archive, routes=routes, pace=opts
+                mc,
+                items,
+                opts.rounds,
+                archive=archive,
+                routes=routes,
+                pace=opts,
+                require_reply=opts.require_reply,
             )
             if not ok:
                 return 2

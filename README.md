@@ -1,3 +1,5 @@
+> **Experimental Berkeley branch** · [Start here](EXPERIMENTS.md) · [P1-Pro field handoff](P1-PRO.md). No hardware validation of this variant.
+
 # MCRS
 
 MCRS is an alternative and somewhat opinionated MeshCore repeater firmware written in

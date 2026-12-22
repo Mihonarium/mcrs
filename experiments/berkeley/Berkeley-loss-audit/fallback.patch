@@ -1,0 +1,622 @@
+diff --git a/tools/coverage/display_site.py b/tools/coverage/display_site.py
+new file mode 100644
+index 0000000..b9d28e9
+--- /dev/null
++++ b/tools/coverage/display_site.py
+@@ -0,0 +1,115 @@
++"""Choose an optional local display from one completed check-in drill."""
++
++import csv
++import json
++import sys
++from collections import Counter
++from pathlib import Path
++
++DEADLINE = 30000
++USB = 500
++
++
++def masks(seen, delay=USB):
++    n = len(seen)
++    indoor = []
++    roof = []
++    for i, row in enumerate(seen):
++        indoor.append(
++            {
++                int(j)
++                for j, t in row.items()
++                if int(j) < n and int(j) != i and t <= DEADLINE
++            }
++        )
++        roof.append(
++            {
++                int(j) - n
++                for j, t in row.items()
++                if int(j) >= n and int(j) - n != i and t + delay <= DEADLINE
++            }
++        )
++    return indoor, roof
++
++
++def choose(indoor, roof):
++    # First maximize the count of messages completed by one extra display.
++    # Break ties by additional deliveries, then lower prior reception.
++    n = len(indoor)
++
++    def value(j):
++        saved = [len(a) for a, b in zip(indoor, roof, strict=True) if j in b - a]
++        return saved.count(n - 2), len(saved), -sum(j in a for a in indoor)
++
++    return max(range(n), key=value)
++
++
++def score(indoor, roof, sites):
++    n = len(indoor)
++    counts = [0] * n
++    full = none = hits = 0
++    for a, b in zip(indoor, roof, strict=True):
++        got = a | (b & sites)
++        hits += len(got)
++        full += len(got) == n - 1
++        none += not got
++        for j in got:
++            counts[j] += 1
++    return full, min(counts), hits, none
++
++
++def read_drill(path):
++    # One row per ordered source/receiver pair. A blank means confirmed miss.
++    with path.open() as f:
++        reader = csv.DictReader(f)
++        if reader.fieldnames != ["source", "receiver", "indoor_ms", "roof_ms"]:
++            raise ValueError("Unexpected drill columns")
++        pairs = {}
++        for row in reader:
++            i, j = int(row["source"]), int(row["receiver"])
++            if i == j or (i, j) in pairs or not 0 <= i < 40 or not 0 <= j < 40:
++                raise ValueError("Invalid site pair")
++            pairs[i, j] = row
++    n = 1 + max(max(k) for k in pairs)
++    if n < 8 or len(pairs) != n * (n - 1):
++        raise ValueError("Incomplete drill")
++    seen = [{} for _ in range(n)]
++    for (i, j), row in pairs.items():
++        for key, idx in (("indoor_ms", j), ("roof_ms", j + n)):
++            if row[key] != "":
++                delay = int(row[key])
++                if delay < 0:
++                    raise ValueError("Negative receipt delay")
++                seen[i][idx] = delay
++    return masks(seen)
++
++
++def sole(sets):
++    a, b = sets
++    lost = Counter()
++    for i, (x, y) in enumerate(zip(a, b, strict=True)):
++        missing = set(range(len(a))) - {i} - x - y
++        if len(missing) == 1:
++            lost.update(missing)
++    return lost
++
++
++def advice(a, b):
++    site = choose(a, b)
++    isolated = sole((a, b))
++    before = score(a, b, set())
++    after = score(a, b, {site})
++    return {
++        "site": site if after[2] > before[2] else None,
++        "if_one_required": site,
++        "investigate_roof_link": max(range(len(a)), key=lambda i: isolated[i])
++        if isolated
++        else None,
++        "sole_misses_by_site": dict(isolated),
++        "extra_complete_in_drill": after[0] - before[0],
++        "extra_receipts_in_drill": after[2] - before[2],
++    }
++
++
++if __name__ == "__main__":
++    print(json.dumps(advice(*read_drill(Path(sys.argv[1])))))
+diff --git a/tools/coverage/fallback.py b/tools/coverage/fallback.py
+new file mode 100644
+index 0000000..e206508
+--- /dev/null
++++ b/tools/coverage/fallback.py
+@@ -0,0 +1,181 @@
++"""Matched indoor and wired roof delivery on Berkeley housing draws."""
++
++import csv
++import json
++import random
++import sys
++from concurrent.futures import ThreadPoolExecutor
++from itertools import product
++from pathlib import Path
++
++from berkeley import load
++from display_site import choose, masks, score
++from houses import trial
++from link_budget import network
++
++
++def decode(raw, n):
++    retry = {}
++    seen = [{} for _ in range(n)]
++    orig = {}
++    for line in raw.splitlines():
++        fields = line.split()
++        if not fields:
++            continue
++        if fields[0] == "retry":
++            retry[int(fields[1])] = int(fields[2])
++        elif fields[0] == "origin":
++            k, i, t = map(int, fields[1:])
++            if k not in retry:
++                orig[k] = (i, t)
++            else:
++                assert orig[retry[k]][0] == i
++        elif fields[0] == "arrival":
++            k, i, t = map(int, fields[1:])
++            src, start = orig[retry.get(k, k)]
++            if i % n != src:
++                seen[src].setdefault(i, t - start)
++    stats = json.loads(raw.split("MCRS_REPORT ")[1].splitlines()[0])
++    assert sorted(i for i, t in orig.values()) == list(range(n))
++    assert stats["sent"] == n + len(retry)
++    return {
++        "seen": seen,
++        "errors": stats["errors"],
++        "ms": sum(x["tx_ms"] for x in stats["boards"]),
++        "retries": len(retry),
++        "drops": stats["source_drops"],
++        "tx": stats["tx"],
++        "rf": json.loads(raw.split("MCRS_RF ")[1].splitlines()[0]),
++    }
++
++
++def evaluate(job):
++    exe, root, n, seed = job
++    rng = random.Random(seed + 133337)
++    weak = rng.randrange(n)
++    outage = rng.randrange(n)
++    edges = network(root, n, seed, "high_tx")
++
++    def radio(data, air, mode, noise):
++        options = {
++            "MCRS_RETRY": "" if mode == "stock" else "echo",
++            "MCRS_RF": f"{noise} 6 1 4 3 0 5",
++            "MCRS_LENGTHS": "32",
++        }
++        return decode(
++            trial(
++                (
++                    exe,
++                    n,
++                    "berkeley",
++                    air,
++                    "random",
++                    "cpp" if mode.startswith("stock") else "off",
++                ),
++                data,
++                options,
++                capture=True,
++            ),
++            n,
++        )
++
++    cases = {}
++    for name in ["ordinary", "shielded", "outage", "noisy"]:
++        extra = 18 if name == "shielded" else 0
++        noise = -109 if name == "noisy" else -115
++        data = []
++        for row in edges.splitlines():
++            i, j, x, y = map(int, row.split())
++            if name == "outage" and n + outage in (i, j):
++                continue
++            loss = extra if weak in (i, j) else 0
++            data.append(f"{i} {j} {max(-159, x - loss)} {max(-159, y - loss)}\n")
++        data = "".join(data)
++        train = (
++            cases["ordinary"]["calibration"]
++            if name == "outage"
++            else radio(data, seed + 100000, "best", noise)
++        )
++        cases[name] = dict(
++            calibration=train,
++            **{
++                m: radio(data, seed + 200000, m, noise)
++                for m in ("stock", "stock_retry", "best")
++            },
++        )
++    return {"n": n, "seed": seed, "weak": weak, "outage": outage, "cases": cases}
++
++
++def analyze(item):
++    n = item["n"]
++    for name, r in item["cases"].items():
++        target = choose(*masks(r["calibration"]["seen"]))
++        for key, arm, sites in (
++            ("stock", "stock", set()),
++            ("stock_retry", "stock_retry", set()),
++            ("best", "best", set()),
++            ("best", "one", {target}),
++            ("best", "all", set(range(n))),
++            ("best", "random", None),
++        ):
++            window = r[key]
++            a, b = masks(window["seen"])
++            if sites is None:
++                metrics = [
++                    sum(col) / n
++                    for col in zip(*(score(a, b, {i}) for i in range(n)), strict=True)
++                ]
++            else:
++                metrics = score(a, b, sites)
++            yield [
++                n,
++                item["seed"],
++                name,
++                arm,
++                target,
++                item["weak"],
++                item["outage"],
++                *metrics,
++                window["ms"],
++                window["retries"],
++                window["drops"],
++            ]
++
++
++if __name__ == "__main__":
++    exe, root, folder = sys.argv[1:]
++    root = Path(root)
++    out = Path(folder)
++    out.mkdir(exist_ok=True)
++    sites, _ = load(root)
++    assert len(sites) == 1219 and sites[:, 2].sum() == 52331
++    with (
++        (out / "traces.jsonl").open("x") as log,
++        (out / "runs.csv").open("x") as results,
++        ThreadPoolExecutor(6) as pool,
++    ):
++        w = csv.writer(results)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "scenario",
++                "arm",
++                "target",
++                "weak",
++                "outage",
++                "full",
++                "worst",
++                "hits",
++                "none",
++                "ms",
++                "retries",
++                "drops",
++            ]
++        )
++        for item in pool.map(
++            evaluate, product([exe], [root], [8, 16, 24, 32, 40], range(27100, 27124))
++        ):
++            print(json.dumps(item, separators=(",", ":")), file=log, flush=True)
++            w.writerows(analyze(item))
++            results.flush()
+diff --git a/tools/coverage/fallback_audit.py b/tools/coverage/fallback_audit.py
+new file mode 100644
+index 0000000..15cfb8e
+--- /dev/null
++++ b/tools/coverage/fallback_audit.py
+@@ -0,0 +1,55 @@
++"""Separate repeated weak destinations from isolated events and audit air costs."""
++
++import csv
++import json
++import sys
++from pathlib import Path
++
++from display_site import advice, masks, sole
++
++
++def audit(path):
++    with (path / "audit.csv").open("w") as f, (path / "traces.jsonl").open() as log:
++        w = csv.writer(f)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "scenario",
++                "sole",
++                "repeated_at_same_site",
++                "sole_at_prior_top",
++                "prior_top",
++                "no_evidence",
++                "calibration_ms",
++                "calibration_errors",
++                "mcrs_errors",
++            ]
++        )
++        for line in log:
++            r = json.loads(line)
++            for name, case in r["cases"].items():
++                drill = case["calibration"]
++                earlier = masks(drill["seen"])
++                current = masks(case["best"]["seen"])
++                a, b = sole(earlier), sole(current)
++                top = max(range(r["n"]), key=lambda i: a[i]) if a else -1
++                w.writerow(
++                    [
++                        r["n"],
++                        r["seed"],
++                        name,
++                        b.total(),
++                        sum(v for j, v in b.items() if a[j]),
++                        b[top],
++                        top,
++                        int(advice(*earlier)["site"] is None),
++                        drill["ms"],
++                        drill["errors"],
++                        case["best"]["errors"],
++                    ]
++                )
++
++
++if __name__ == "__main__":
++    audit(Path(sys.argv[1]))
+diff --git a/tools/coverage/fallback_summary.py b/tools/coverage/fallback_summary.py
+new file mode 100644
+index 0000000..6f3097d
+--- /dev/null
++++ b/tools/coverage/fallback_summary.py
+@@ -0,0 +1,138 @@
++"""Paired per-seed summaries. Cluster resampling retains nested sizes."""
++
++import csv
++import json
++import sys
++from collections import defaultdict
++from pathlib import Path
++
++import numpy as np
++from display_site import masks
++from fallback import analyze
++
++
++def summarize(path):
++    groups = defaultdict(dict)
++    extra = defaultdict(list)
++    with (path / "traces.jsonl").open() as f:
++        for line in f:
++            x = json.loads(line)
++            for (
++                n,
++                seed,
++                case,
++                arm,
++                target,
++                weak,
++                outage,
++                full,
++                worst,
++                hits,
++                none,
++                ms,
++                retries,
++                drops,
++            ) in analyze(x):
++                for size in (n, 0):
++                    groups[case, size, arm][seed, n] = np.array(
++                        [
++                            100 * full / n,
++                            100 * worst / (n - 1),
++                            100 * hits / n / (n - 1),
++                            ms / n / 1000,
++                            n - full,
++                            none,
++                            ms / 1000,
++                            retries,
++                            drops,
++                        ]
++                    )
++                if arm == "one":
++                    a, b = masks(x["cases"][case]["best"]["seen"])
++                    # Even perfect local access at all homes cannot fix these.
++                    for i, (indoor, roof) in enumerate(zip(a, b, strict=True)):
++                        missing = set(range(n)) - {i} - indoor
++                        if not missing:
++                            continue
++                        if not (indoor | roof):
++                            kind = "no_other_home"
++                        elif len(missing - roof) == 1:
++                            kind = "single_miss_both"
++                        elif missing - roof:
++                            kind = "multi_miss_both"
++                        elif len(missing) > 1:
++                            kind = "multiple_local"
++                        elif target in missing:
++                            kind = "rescued"
++                        else:
++                            kind = "other_local"
++                        extra[case].append(kind)
++    with (path / "summary.csv").open("w") as f:
++        w = csv.writer(f)
++        w.writerow(
++            [
++                "scenario",
++                "n",
++                "arm",
++                "full_pct",
++                "worst_pct",
++                "reach_pct",
++                "sec_per_original",
++                "incomplete",
++                "no_recipient",
++                "seconds",
++                "retries",
++                "drops",
++                "paired_delta",
++                "lo",
++                "hi",
++                "wins",
++                "losses",
++            ]
++        )
++        for (case, size, arm), rows in sorted(groups.items()):
++            vals = np.array(list(rows.values()))
++            ref = groups[case, size, "best"]
++            delta = np.array([row[0] - ref[key][0] for key, row in rows.items()])
++            clusters = defaultdict(list)
++            for (s, n), v in zip(rows, delta, strict=True):
++                clusters[s].append(v)
++            assert set(clusters) == set(range(27100, 27124)) and all(
++                len(c) == (1 if size else 5) for c in clusters.values()
++            )
++            means = [np.mean(x) for x in clusters.values()]
++            ci = np.percentile(
++                np.random.default_rng(377)
++                .choice(means, (10000, len(means)))
++                .mean(axis=1),
++                [2.5, 97.5],
++            )
++            w.writerow(
++                [
++                    case,
++                    size,
++                    arm,
++                    *np.round(vals[:, :4].mean(axis=0), 4),
++                    *np.round(vals[:, 4:].sum(axis=0), 4),
++                    *np.round([delta.mean(), *ci], 4),
++                    sum(delta > 0),
++                    sum(delta < 0),
++                ]
++            )
++    with (path / "failures.csv").open("w") as f:
++        w = csv.writer(f)
++        names = [
++            "no_other_home",
++            "single_miss_both",
++            "multi_miss_both",
++            "multiple_local",
++            "rescued",
++            "other_local",
++        ]
++        w.writerow(["scenario", *names])
++        for k, v in extra.items():
++            w.writerow([k, *[v.count(name) for name in names]])
++
++
++if __name__ == "__main__":
++    summarize(Path(sys.argv[1]))
+diff --git a/tools/coverage/houses.py b/tools/coverage/houses.py
+index a5d9b26..f3b59ec 100644
+--- a/tools/coverage/houses.py
++++ b/tools/coverage/houses.py
+@@ -56,7 +56,15 @@ def edges(g, n, seed):
+     return "".join(out)
+ 
+ 
+-def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=False):
++def trial(
++    args,
++    custom_edges=None,
++    overrides=None,
++    roof_origin=False,
++    diversity=False,
++    *,
++    capture=False,
++):
+     exe, n, g, seed, pace, mode = args
+     env = {
+         k: v
+@@ -113,6 +121,8 @@ def trial(args, custom_edges=None, overrides=None, roof_origin=False, diversity=
+             env=env,
+             text=True,
+         )
++    if capture:
++        return raw
+     retries = {}
+     origins = {}
+     seen = {}
+diff --git a/tools/coverage/test_fallback.py b/tools/coverage/test_fallback.py
+new file mode 100644
+index 0000000..242174e
+--- /dev/null
++++ b/tools/coverage/test_fallback.py
+@@ -0,0 +1,57 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from display_site import advice, choose, masks, read_drill, score
++from fallback import decode
++
++
++class Display(unittest.TestCase):
++    def test_drill(self):
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / "drill.csv"
++            rows = ["source,receiver,indoor_ms,roof_ms"]
++            for i in range(8):
++                for j in range(8):
++                    if i != j:
++                        rows.append(
++                            f"{i},{j}," + ("30001" if j == 2 else "30000") + ",29500"
++                        )
++            path.write_text("\n".join(rows))
++            a, b = read_drill(path)
++            self.assertEqual(choose(a, b), 2)
++            self.assertEqual(score(a, b, {2}), (8, 7, 56, 0))
++            self.assertEqual(advice(a, b)["extra_complete_in_drill"], 7)
++            path.write_text("\n".join(rows[:-1]))
++            with self.assertRaises(ValueError):
++                read_drill(path)
++
++    def test_late(self):
++        a, b = masks([{"3": 29501, "0": 1}, {"0": 30000}])
++        self.assertIsNone(advice(a, b)["site"])
++        self.assertEqual(score(a, b, {0, 1}), (1, 0, 1, 1))
++
++    def test_radio_gap(self):
++        indoor = [{1}, {0}, {0, 1}]
++        info = advice(indoor, indoor)
++        self.assertIsNone(info["site"])
++        self.assertEqual(info["investigate_roof_link"], 2)
++        self.assertEqual(info["sole_misses_by_site"], {2: 2})
++
++    def test_priority(self):
++        a = [{1, 2}, set(), set(), set()]
++        b = [{3}, {0}, {0}, {0}]
++        self.assertEqual(choose(a, b), 3)
++
++    def test_retry(self):
++        raw = """origin 1 0 100
++origin 2 1 200
++retry 3 1
++origin 3 0 12100
++arrival 3 1 30101
++arrival 2 2 1100
++MCRS_RF {}
++MCRS_REPORT {"sent":3,"errors":1,"boards":[{"tx_ms":44}],"source_drops":0,"tx":3}"""
++        data = decode(raw, 2)
++        self.assertEqual(data["errors"], 1)
++        self.assertEqual(score(*masks(data["seen"]), {0, 1}), (1, 0, 1, 1))
+diff --git a/tools/rings/compare.sh b/tools/rings/compare.sh
+index 8f5be46..406cfe3 100755
+--- a/tools/rings/compare.sh
++++ b/tools/rings/compare.sh
+@@ -25,6 +25,11 @@ exe=$(python3 -c 'import json,sys
+ [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
+ print(path)' < "$work/build.jsonl")
+ cd "$root"
++if [[ ${1:-} == fallback ]]; then
++    shift
++    python3 tools/coverage/fallback.py "$exe" "$@"
++    exit 0
++fi
+ if [[ ${1:-} == joint ]]; then
+     shift
+     python3 tools/coverage/joint.py "$exe" "$@"

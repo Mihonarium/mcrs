@@ -101,7 +101,9 @@ def run(o, ports, lines):
             if time.monotonic() >= due:
                 del pending[data]
                 last = max(last + 1, int(time.time()))
-                retry = seal(key, o.name, text, last)
+                retry = seal(
+                    key, o.name, text, last, extended=getattr(o, "long_text", False)
+                )
                 seen.append(retry[2:])
                 print(
                     "Retry queued on", submit(ports, sorted(active), retry), flush=True
@@ -118,7 +120,9 @@ def run(o, ports, lines):
                 raise ValueError("Use /send TEXT, /code WORD or /quit")
             text = line[6:].strip()
             stamp = max(last + 1, int(time.time()))
-            frame = seal(key, o.name, text, stamp)
+            frame = seal(
+                key, o.name, text, stamp, extended=getattr(o, "long_text", False)
+            )
             check_size(o, frame)
         except ValueError as exc:
             print(exc, file=sys.stderr)

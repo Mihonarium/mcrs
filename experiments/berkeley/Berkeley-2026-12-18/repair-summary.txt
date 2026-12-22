@@ -1,0 +1,137 @@
+case arm runs avg_full% avg_worst% total_tx_s incomplete missed_pairs total_no_recipient weak_received% weak_sent% retries
+joint best_two 100 19.254 20.48 11812.34 1881.0 7310.0 171.0 27.066 6.89 768
+joint stock_echo 100 18.556 19.478 10559.965 1895.0 9127.0 226.0 26.133 6.846 370
+joint stock_three 100 20.781 21.763 12848.18 1841.0 5543.0 126.0 29.397 8.922 1284
+joint stock_two 100 19.7 20.651 11726.725 1867.0 7295.0 171.0 27.982 6.89 763
+joint wire_three 100 19.852 21.137 13025.443 1864.0 5882.0 129.0 28.114 9.803 1289
+joint wire_two 100 19.279 20.506 11831.931 1880.0 7345.0 171.0 27.092 6.89 767
+ordinary best_two 100 68.958 69.497 12216.31 756.0 3073.0 53.0 94.529 94.097 509
+ordinary stock_echo 100 69.127 69.494 11441.945 754.0 4452.0 87.0 92.458 87.349 255
+ordinary stock_three 100 72.392 72.465 12699.97 678.0 1903.0 28.0 96.274 94.386 698
+ordinary stock_two 100 71.317 71.705 12118.375 711.0 3152.0 56.0 94.844 93.3 488
+ordinary wire_three 100 69.496 69.923 12861.22 737.0 2076.0 28.0 95.598 96.19 738
+ordinary wire_two 100 69.0 69.54 12240.48 755.0 3055.0 53.0 94.572 94.097 511
+outage best_two 100 62.846 63.519 11829.715 870.0 3531.0 75.0 92.93 91.461 545
+outage stock_echo 100 63.0 63.784 11027.182 867.0 4915.0 111.0 90.114 90.274 289
+outage stock_three 100 65.19 65.374 12195.377 821.0 2609.0 62.0 94.098 94.15 752
+outage stock_two 100 64.252 64.525 11609.942 843.0 3862.0 90.0 92.358 90.992 508
+outage wire_three 100 63.262 63.785 12454.04 857.0 2745.0 55.0 93.87 94.359 811
+outage wire_two 100 62.821 63.494 11829.425 871.0 3566.0 75.0 92.879 91.461 546
+shielded best_two 100 68.694 68.998 12684.55 775.0 3751.0 81.0 93.505 90.877 740
+shielded stock_echo 100 68.579 69.08 11399.525 761.0 4754.0 106.0 91.769 90.234 321
+shielded stock_three 100 71.84 71.989 13598.71 692.0 2414.0 45.0 95.738 92.922 1222
+shielded stock_two 100 69.648 70.06 12522.57 739.0 3732.0 91.0 93.751 86.302 726
+shielded wire_three 100 70.429 71.037 14114.43 734.0 2063.0 33.0 95.37 95.597 1240
+shielded wire_two 100 68.602 68.903 12650.165 778.0 3849.0 82.0 93.41 90.877 738
+joint best_two -> wire_two
+full_pct [0.025 0.    0.075]
+worst_pct [0.026 0.    0.077]
+missed [ 0.35 -0.06  1.11]
+weak_rx_pct [0.026 0.    0.077]
+weak_tx_pct [0. 0. 0.]
+tx change % 0.166
+joint best_two -> wire_three
+full_pct [0.598 0.044 1.219]
+worst_pct [0.657 0.137 1.212]
+missed [-14.28 -19.36  -9.52]
+weak_rx_pct [1.048 0.439 1.7  ]
+weak_tx_pct [ 2.913 -2.     8.   ]
+tx change % 10.27
+joint stock_two -> wire_three
+full_pct [ 0.152 -0.835  1.027]
+worst_pct [ 0.486 -0.33   1.311]
+missed [-14.13 -20.19  -8.59]
+weak_rx_pct [ 0.132 -1.032  1.166]
+weak_tx_pct [ 2.913 -2.13   8.913]
+tx change % 11.075
+joint stock_three -> wire_three
+full_pct [-0.929 -2.015  0.031]
+worst_pct [-0.626 -1.738  0.425]
+missed [ 3.39 -0.44  7.74]
+weak_rx_pct [-1.283 -2.344 -0.337]
+weak_tx_pct [ 0.881 -2.163  3.968]
+tx change % 1.38
+ordinary best_two -> wire_two
+full_pct [0.042 0.    0.125]
+worst_pct [0.043 0.    0.13 ]
+missed [-0.18 -0.54  0.  ]
+weak_rx_pct [0.043 0.    0.13 ]
+weak_tx_pct [0. 0. 0.]
+tx change % 0.198
+ordinary best_two -> wire_three
+full_pct [ 0.538 -0.325  1.427]
+worst_pct [ 0.426 -0.381  1.26 ]
+missed [ -9.97 -12.96  -7.2 ]
+weak_rx_pct [1.07  0.617 1.513]
+weak_tx_pct [2.093 0.029 5.051]
+tx change % 5.279
+ordinary stock_two -> wire_three
+full_pct [-1.821 -3.106 -0.529]
+worst_pct [-1.782 -3.101 -0.458]
+missed [-10.76 -16.09  -5.66]
+weak_rx_pct [ 0.754 -0.052  1.509]
+weak_tx_pct [ 2.89  -0.043  5.957]
+tx change % 6.13
+ordinary stock_three -> wire_three
+full_pct [-2.896 -4.288 -1.588]
+worst_pct [-2.542 -3.796 -1.353]
+missed [ 1.73 -1.14  4.58]
+weak_rx_pct [-0.676 -1.337 -0.034]
+weak_tx_pct [ 1.804 -0.232  4.777]
+tx change % 1.27
+outage best_two -> wire_two
+full_pct [-0.025 -0.15   0.075]
+worst_pct [-0.026 -0.154  0.077]
+missed [ 0.35 -1.17  2.22]
+weak_rx_pct [-0.051 -0.154  0.   ]
+weak_tx_pct [0. 0. 0.]
+tx change % -0.002
+outage best_two -> wire_three
+full_pct [ 0.417 -0.525  1.448]
+worst_pct [ 0.266 -0.694  1.275]
+missed [ -7.86 -12.3   -3.57]
+weak_rx_pct [0.94  0.165 1.746]
+weak_tx_pct [ 2.898 -0.034  6.015]
+tx change % 5.278
+outage stock_two -> wire_three
+full_pct [-0.99  -2.25   0.294]
+worst_pct [-0.74  -2.077  0.614]
+missed [-11.17 -16.61  -5.68]
+weak_rx_pct [1.512 0.502 2.501]
+weak_tx_pct [3.367 0.673 6.64 ]
+tx change % 7.27
+outage stock_three -> wire_three
+full_pct [-1.927 -3.312 -0.565]
+worst_pct [-1.589 -2.925 -0.27 ]
+missed [ 1.36 -2.05  4.98]
+weak_rx_pct [-0.228 -1.041  0.504]
+weak_tx_pct [ 0.208 -0.409  1.208]
+tx change % 2.121
+shielded best_two -> wire_two
+full_pct [-0.092 -0.25   0.   ]
+worst_pct [-0.095 -0.259  0.   ]
+missed [0.98 0.   2.55]
+weak_rx_pct [-0.095 -0.259  0.   ]
+weak_tx_pct [0. 0. 0.]
+tx change % -0.271
+shielded best_two -> wire_three
+full_pct [1.735 0.673 2.808]
+worst_pct [2.039 1.048 3.071]
+missed [-16.88 -22.15 -11.9 ]
+weak_rx_pct [1.866 1.106 2.69 ]
+weak_tx_pct [4.72  1.069 9.314]
+tx change % 11.273
+shielded stock_two -> wire_three
+full_pct [ 0.781 -0.667  2.356]
+worst_pct [ 0.977 -0.154  2.155]
+missed [-16.69 -21.09 -12.24]
+weak_rx_pct [1.62  0.676 2.501]
+weak_tx_pct [ 9.295  4.208 14.887]
+tx change % 12.712
+shielded stock_three -> wire_three
+full_pct [-1.41  -2.956 -0.077]
+worst_pct [-0.953 -2.081  0.085]
+missed [-3.51 -7.9   0.82]
+weak_rx_pct [-0.368 -1.144  0.389]
+weak_tx_pct [ 2.675 -1.136  6.605]
+tx change % 3.792

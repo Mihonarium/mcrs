@@ -72,6 +72,11 @@ impl Window {
     }
 }
 impl Roof {
+    #[cfg(test)]
+    pub(crate) fn sim_standby(&self, channel: u8) {
+        self.channel.set(Some(channel));
+        self.standby_until.set(u64::MAX);
+    }
     // Only redundant multi-hop group floods. Keep first-hop access for local clients.
     pub(super) fn standby(&self, p: &Packet, now: u64) -> bool {
         now < self.standby_until.get()
@@ -200,7 +205,7 @@ fn decode(s: &str) -> Option<Vec<u8>> {
 }
 fn valid(data: &[u8], channel: Option<u8>) -> bool {
     data.len() >= 21
-        && data.len() <= 69
+        && data.len() <= 133
         && (data.len() - 5).is_multiple_of(16)
         && data[..2] == [0x15, 0]
         && Some(data[2]) == channel

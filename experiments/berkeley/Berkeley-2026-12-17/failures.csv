@@ -1,0 +1,5 @@
+scenario,no_other_home,single_miss_both,multi_miss_both,multiple_local,rescued,other_local
+outage,130,689,228,1,22,58
+noisy,147,808,524,7,24,92
+ordinary,102,582,166,4,24,61
+shielded,102,594,143,1,18,81

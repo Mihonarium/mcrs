@@ -1,0 +1,792 @@
+--- a/repeater/src/app/cli.rs
++++ b/repeater/src/app/cli.rs
+@@ -21,7 +21,7 @@
+     TextMessagePlaintext, TextType,
+ };
+ 
+-const LINE_BUFFER_LEN: usize = 160;
++const LINE_BUFFER_LEN: usize = 276;
+ const REMOTE_CLI_REPLY_MAX_LEN: usize = 160;
+ const REMOTE_CLI_PREFIX: &str = "cli ";
+ const ANON_REQ_TYPE_REGIONS: u8 = 0x01;
+@@ -37,6 +37,7 @@
+ pub struct Cli {
+     line: [u8; LINE_BUFFER_LEN],
+     len: usize,
++    overflow: bool,
+     last_was_carriage_return: bool,
+ }
+ 
+@@ -71,6 +72,7 @@
+         Self {
+             line: [0; LINE_BUFFER_LEN],
+             len: 0,
++            overflow: false,
+             last_was_carriage_return: false,
+         }
+     }
+@@ -117,6 +119,7 @@
+                 self.len += 1;
+             }
+             _ => {
++                self.overflow = true;
+                 warn!("CLI: line too long");
+                 self.len = 0;
+             }
+@@ -128,6 +131,10 @@
+         &mut self,
+         context: &AppContext<P, S>,
+     ) -> Option<CliResponse> {
++        if core::mem::take(&mut self.overflow) {
++            self.len = 0;
++            return None;
++        }
+         if self.len == 0 {
+             return None;
+         }
+--- a/repeater/src/app/roof.rs
++++ b/repeater/src/app/roof.rs
+@@ -72,6 +72,11 @@
+     }
+ }
+ impl Roof {
++    #[cfg(test)]
++    pub(crate) fn sim_standby(&self, channel: u8) {
++        self.channel.set(Some(channel));
++        self.standby_until.set(u64::MAX);
++    }
+     // Only redundant multi-hop group floods. Keep first-hop access for local clients.
+     pub(super) fn standby(&self, p: &Packet, now: u64) -> bool {
+         now < self.standby_until.get()
+@@ -200,7 +205,7 @@
+ }
+ fn valid(data: &[u8], channel: Option<u8>) -> bool {
+     data.len() >= 21
+-        && data.len() <= 69
++        && data.len() <= 133
+         && (data.len() - 5).is_multiple_of(16)
+         && data[..2] == [0x15, 0]
+         && Some(data[2]) == channel
+--- a/repeater/src/repeater/sim/air.rs
++++ b/repeater/src/repeater/sim/air.rs
+@@ -18,6 +18,7 @@
+     // Optional receiver-specific total external power (mW) and CAD flag.
+     local: Vec<Vec<(u64, f64, bool)>>,
+     changes: Vec<u64>,
++    dwell: u64,
+     pub late_lock: bool,
+     seed: u64,
+     counters: Vec<u64>,
+@@ -95,6 +96,7 @@
+             background: 0,
+             local: vec![Vec::new(); n],
+             changes: Vec::new(),
++            dwell: std::env::var("MCRS_DWELL").map_or(0, |x| x.parse().unwrap()),
+             late_lock: false,
+             seed: seed ^ 0x8f21657aab203a54,
+             counters: vec![0; n],
+@@ -134,7 +136,18 @@
+             (v[k - 1].1, v[k - 1].2)
+         }
+     }
++    fn switching(&self, t: u64) -> bool {
++        self.dwell > 0 && t >= self.dwell && t % self.dwell < 50
++    }
+     pub fn boundary(&self, t: u64) -> u64 {
++        let next = self.energy_boundary(t);
++        if self.dwell == 0 {
++            return next;
++        }
++        let start = t - t % self.dwell;
++        next.min(start + if self.switching(t) { 50 } else { self.dwell })
++    }
++    fn energy_boundary(&self, t: u64) -> u64 {
+         if !self.changes.is_empty() {
+             return self
+                 .changes
+@@ -153,7 +166,7 @@
+             && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
+     }
+     pub fn busy(&self, i: usize, now: u64) -> bool {
+-        if self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
++        if self.switching(now) || self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
+             return true;
+         }
+         self.signals.iter().any(|s| {
+@@ -236,6 +249,10 @@
+         } else {
+             (0., 0, None)
+         };
++        // A retune invalidates the entire in-flight packet including its old preamble.
++        if self.switching(t) {
++            self.signals.clear();
++        }
+         let mut total = vec![background; nodes.len()];
+         if !self.changes.is_empty() {
+             for (i, entry) in total.iter_mut().enumerate() {
+@@ -415,6 +432,20 @@
+         air.shadow = 0.;
+         air.fade = 0.;
+         air
++    }
++    #[test]
++    fn switch_cuts_reception() {
++        let mesh = Mesh::new(3, 3, 42, 0);
++        let mut air = model();
++        air.dwell = 10000;
++        assert_eq!(air.boundary(9999), 10000);
++        assert!(air.busy(1, 10001));
++        assert_eq!(air.boundary(10001), 10050);
++        air.begin(0, &[1], 9950);
++        air.step(&mesh.nodes, 9950, 10000);
++        air.step(&mesh.nodes, 10000, 10050);
++        assert!(air.signals.is_empty());
++        assert!(!air.busy(1, 10050));
+     }
+     fn pair(first: f64, second: f64, delay: u64, fec: u64, step: u64) -> (Vec<usize>, Counts) {
+         let mesh = Mesh::new(3, 3, 42, 0);
+--- a/repeater/src/repeater/sim/board.rs
++++ b/repeater/src/repeater/sim/board.rs
+@@ -291,6 +291,13 @@
+     config.set_repeat_enabled(port.relay);
+     let mut radio = Modem(port.clone(), config.radio());
+     let ctx = AppContext::new(board, config, flash);
++    if let Ok(spec) = std::env::var("MCRS_STANDBY") {
++        let mut fields = spec.split_whitespace();
++        let channel = fields.next().unwrap().parse::<u8>().unwrap();
++        if port.relay && fields.any(|v| v.parse::<usize>().unwrap() == port.id) {
++            ctx.control.roof.sim_standby(channel);
++        }
++    }
+     if port.relay && std::env::var("MCRS_ECHO_GUARD").is_ok() {
+         ctx.control.roof.guard(true);
+     }
+--- a/repeater/src/repeater/sim/mod.rs
++++ b/repeater/src/repeater/sim/mod.rs
+@@ -378,6 +378,10 @@
+                 if self.interactive {
+                     let data = &f.frame.data;
+                     let start = 2 + usize::from(data[1] & 63) * (1 + usize::from(data[1] >> 6));
++                    if std::env::var_os("MCRS_PATH_LOG").is_some() && start > 2 {
++                        let path = data[2..start].iter().map(|b| format!("{b:02x}")).collect::<String>();
++                        std::println!("PATH {} {path}", 1 + (data[1] >> 6));
++                    }
+                     let body = data[start..]
+                         .iter()
+                         .map(|b| format!("{b:02x}"))
+--- a/repeater/src/repeater/sim/scenarios.rs
++++ b/repeater/src/repeater/sim/scenarios.rs
+@@ -759,7 +759,7 @@
+ fn drive(m: &mut Mesh, end: u64) {
+     use std::io::{BufRead, Write};
+     m.interactive = true;
+-    assert!(m.air.is_some() && env::var_os("STOCK").is_none());
++    assert!(m.air.is_some());
+     for line in std::io::stdin().lock().lines() {
+         let line = line.unwrap();
+         let mut words = line.split_whitespace();
+@@ -774,7 +774,7 @@
+                 m.air.as_mut().unwrap().power_delta[i] = delta;
+                 continue;
+             }
+-            assert!(item.is_ascii() && (42..=138).contains(&item.len()) && item.len() % 2 == 0);
++            assert!(item.is_ascii() && (42..=266).contains(&item.len()) && item.len() % 2 == 0);
+             let bytes: Vec<_> = (0..item.len())
+                 .step_by(2)
+                 .map(|k| u8::from_str_radix(&item[k..k + 2], 16).unwrap())
+@@ -784,6 +784,7 @@
+                     && bytes[1] == 0
+                     && Packet::decode(&bytes).is_ok()
+             );
++            assert!(env::var_os("STOCK").is_none() || !m.nodes[i].port.relay);
+             let p = &m.nodes[i].port;
+             p.outbound.borrow_mut().push_back(bytes);
+             p.due.set(m.time.get());
+--- a/tools/coverage/checkin.py
++++ b/tools/coverage/checkin.py
+@@ -20,8 +20,8 @@
+ 
+ 
+ def plan(roster, message, replies=False):
+-    if not isinstance(roster, dict) or not 1 <= len(roster) <= 32:
+-        raise ValueError("Supply a JSON object of 1–32 names and full public keys")
++    if not isinstance(roster, dict) or not 1 <= len(roster) <= 40:
++        raise ValueError("Supply a JSON object of 1–40 names and full public keys")
+     if not message.strip() or "\0" in message:
+         raise ValueError("Supply nonempty message text on stdin")
+     items = {}
+@@ -50,10 +50,21 @@
+ 
+ 
+ async def deliver(
+-    mc, items, rounds=2, spacing=5, wait=30, archive=None, routes=None, pace=None
++    mc,
++    items,
++    rounds=2,
++    spacing=5,
++    wait=30,
++    archive=None,
++    routes=None,
++    pace=None,
++    *,
++    require_reply=False,
+ ):
+     from meshcore import EventType
+ 
++    if require_reply and archive is None:
++        raise ValueError("Reply matching requires an inbox archive")
+     contacts = [c["public_key"].lower() for c in mc.contacts.values()]
+     for prefix, item in items.items():
+         if [k for k in contacts if k.startswith(prefix)] != [item["key"]]:
+@@ -88,7 +99,7 @@
+             changed.set()
+ 
+     def confirmed(item):
+-        return item["reply"] or item["radio"]
++        return item["reply"] or (not require_reply and item["radio"])
+ 
+     def report():
+         print(
+@@ -165,7 +176,11 @@
+                     break
+             if all(confirmed(i) for i in items.values()):
+                 break
+-        if archive is not None and not all(i["reply"] for i in items.values()):
++        if (
++            archive is not None
++            and not require_reply
++            and not all(i["reply"] for i in items.values())
++        ):
+             await asyncio.sleep(wait)
+         if routes:
+             await routes.finish(mc, items)
+@@ -188,6 +203,11 @@
+         type=Path,
+         help="Fetch the radio inbox and archive incoming text in a new private JSONL file",
+     )
++    parser.add_argument(
++        "--require-reply",
++        action="store_true",
++        help="Retry recipients missing a matching text reply even after a radio ACK",
++    )
+     pacing.add_args(parser)
+     parser.add_argument(
+         "--routes",
+@@ -195,6 +215,8 @@
+         help="Store local path history and allow changing contact routes on this companion",
+     )
+     opts = parser.parse_args()
++    if opts.require_reply and not opts.replies:
++        parser.error("--require-reply requires --replies")
+     pacing.delay(opts)
+     routes = None
+     if opts.routes:
+@@ -236,7 +258,13 @@
+             if (await mc.commands.get_contacts()).is_error():
+                 raise RuntimeError("Cannot load contacts")
+             ok = await deliver(
+-                mc, items, opts.rounds, archive=archive, routes=routes, pace=opts
++                mc,
++                items,
++                opts.rounds,
++                archive=archive,
++                routes=routes,
++                pace=opts,
++                require_reply=opts.require_reply,
+             )
+             if not ok:
+                 return 2
+--- /dev/null
++++ b/tools/coverage/full_trial.py
+@@ -0,0 +1,236 @@
++import os, sys, random, tempfile, subprocess, csv
++from pathlib import Path
++from collections import defaultdict
++from concurrent.futures import ThreadPoolExecutor
++from itertools import product
++from path_repair import environment
++from interference import trace
++from multipart import parts, join, seal
++from selective import choose
++from roof import channel, unseal
++from link_budget import network
++
++K = bytes(16)
++TEXT = "Everyone is safe. We have drinking water for two days. Please check on our neighbors and meet at the park at noon."
++assert len(TEXT) <= 117, len(TEXT)
++
++
++def run(job):
++    n, seed, case = job
++    root = Path(sys.argv[2])
++    edges, weak, cut, loss = environment(root, n, seed, case)
++    rng = random.Random(seed + 215)
++    start = [rng.randrange(n * 20) * 250 for i in range(n)]
++    roofs = range(n, 2 * n)
++    heard = {r: set() for r in range(2 * n)}
++    for row in network(root, n, seed, "high_tx").splitlines():
++        i, j, x, y = map(int, row.split())
++        for a, b, v in [(i, j, x), (j, i, y)]:
++            if v + rng.gauss(0, 3) >= -115:
++                heard[a].add(b)
++    standby = choose(heard, roofs)
++    duration = n * 5 + 30
++    result = []
++    with tempfile.TemporaryDirectory() as td:
++        p = Path(td)
++        (p / "edges").write_text(edges)
++        with (p / "raw").open("w") as f:
++            trace(root, n, seed, duration, 4 if case == "joint" else 1, f)
++        with (p / "trace").open("w") as f:
++            for l in (p / "raw").read_text().splitlines():
++                t, i, powr, cad = l.split()
++                power = (
++                    float(powr) * 10 ** (-loss[int(i)] / 10)
++                    if int(i) < n
++                    else float(powr)
++                )
++                print(t, i, f"{power:.10g}", 0 if power < 1e-12 else cad, file=f)
++        from retune import schedule
++
++        if any("hop" in a or "fixedB" in a for a in sys.argv[5:]):
++            for dwell in [0, 10000, 30000]:
++                schedule(p / "trace", p / str(dwell), duration * 1000, dwell, 17321)
++        for arm in sys.argv[5:]:
++            env = {
++                k: v
++                for k, v in os.environ.items()
++                if not k.startswith("MCRS_")
++                and k not in ("STOCK", "MIX", "WHY_SCAN", "WHY_TWO")
++            }
++            env.update(
++                MCRS_INTERACTIVE="1",
++                MCRS_SIM=f"{2*n} {2*n} {duration} {duration} 0 30 0 {seed+200000} {n} 100 500 0 1 0 0 48 0 0",
++                MCRS_RELAYS=" ".join(map(str, roofs)),
++                MCRS_POLICY="off",
++                MCRS_RF="-115 6 1 4 3 0 5",
++                MCRS_CHANNEL="3 3 0 1",
++                MCRS_SIM_HOPS="16",
++                MCRS_STOCK_HOPS="16",
++                MCRS_RX_GUARD="1",
++                MCRS_SCAN="21",
++                MCRS_EDGES=str(p / "edges"),
++                MCRS_EXTERNAL=str(p / "trace"),
++            )
++            if arm.startswith("stock"):
++                env["STOCK"] = "1"
++            if "select" in arm:
++                env["MCRS_STANDBY"] = " ".join(
++                    map(str, [channel(K)[0], *sorted(standby)])
++                )
++            if "hop" in arm or "fixedB" in arm:
++                dwell = (
++                    "0" if "fixedB" in arm else ("10000" if "hop10" in arm else "30000")
++                )
++                env.update(
++                    MCRS_EXTERNAL=str(p / ("trace" if "sham" in arm else dwell)),
++                    MCRS_DWELL=dwell,
++                )
++            if "quiet" in arm:
++                env.pop("MCRS_EXTERNAL",None)
++            if "wire" in arm:
++                env["MCRS_PATH_LOG"] = "1"
++            if "backup" in arm and case == "joint":
++                (p / "backup").write_text(environment(root, n, seed, "shielded")[0])
++                env["MCRS_EDGES"] = str(p / "backup")
++            path = set()
++            times = defaultdict(list)
++            meta = {}
++            rx = defaultdict(dict)
++            seen = defaultdict(set)
++            ms = 0
++            retry = random.Random(seed + 4456)
++            for i, t in enumerate(start):
++                name = f"H{i:02}"
++                chunks = (
++                    [TEXT] if "native" in arm else parts(name, TEXT, f"{seed*50+i:08x}")
++                )
++                for k, chunk in enumerate(chunks):
++                    first = t + 2000 * k
++                    for attempt, at in enumerate(
++                        [
++                            first,
++                            first + retry.randint(32, 64) * 250,
++                            first + retry.randint(72, 88) * 250,
++                        ]
++                    ):
++                        if at >= t + 30000:
++                            continue
++                        frame = seal(
++                            K,
++                            name,
++                            chunk,
++                            1700000000 + at // 1000,
++                            extended="native" in arm,
++                        )
++                        meta[frame[2:]] = i, k
++                        times[at].append((i, k, attempt, frame))
++            with subprocess.Popen(
++                [
++                    sys.argv[1],
++                    "repeater::sim::scenarios::report",
++                    "--exact",
++                    "--ignored",
++                    "--nocapture",
++                ],
++                env=env,
++                text=True,
++                stdin=subprocess.PIPE,
++                stdout=subprocess.PIPE,
++            ) as sim:
++                ticks = sorted(set(times) | {duration * 1000, 0})
++                for now, end in zip(ticks, ticks[1:]):
++                    items = [
++                        f"{i}={frame.hex()}"
++                        for i, k, a, frame in times[now]
++                        if not a or len(seen[i, k]) < 2
++                    ]
++                    print(end, *items, file=sim.stdin, flush=True)
++                    for line in sim.stdout:
++                        v = line.split()
++                        if not v:
++                            continue
++                        if v[0] == "STEP":
++                            assert int(v[1]) == end
++                            break
++                        if v[0] == "TX":
++                            ms += int(v[3])
++                        if v[0] == "PATH":
++                            size = int(v[1]) * 2
++                            path = {
++                                v[2][b : b + size] for b in range(0, len(v[2]), size)
++                            }
++                            continue
++                        if v[0] != "RX":
++                            continue
++                        evidence, path = path, set()
++                        _, t, j, _, _, via, h = v
++                        data = bytes.fromhex(h)[2:]
++                        i, k = meta[data]
++                        j = int(j)
++                        if int(t) > start[i] + 30000:
++                            continue
++                        if i == j:
++                            seen[i, k].update(evidence if "wire" in arm else {int(via)})
++                        else:
++                            rx[i, j].setdefault(k, data)
++                    else:
++                        raise RuntimeError("incomplete")
++                assert sim.wait() == 0
++            counts = [0] * n
++            full = none = partial = roofmiss = 0
++            for i in range(n):
++                sent = 0
++                for j in range(n):
++                    if i == j:
++                        continue
++                    if (
++                        (
++                            len(rx[i, j]) == 1
++                            and unseal(K, rx[i, j][0])[1] == f"H{i:02}: {TEXT}"
++                        )
++                        if "native" in arm
++                        else join(K, rx[i, j].values()) == TEXT
++                    ):
++                        counts[j] += 1
++                        sent += 1
++                    else:
++                        partial += bool(rx[i, j])
++                        roofmiss += len(rx[i, j + n]) < len(chunks)
++                full += sent == n - 1
++                none += sent == 0
++            result.append(
++                [
++                    n,
++                    seed,
++                    case,
++                    arm,
++                    full,
++                    min(counts),
++                    n * (n - 1) - sum(counts),
++                    ms,
++                    none,
++                    partial,
++                    roofmiss,
++                    len(standby),
++                    counts[weak],
++                ]
++            )
++    return result
++
++
++if __name__ == "__main__":
++    writer = csv.writer(sys.stdout)
++    writer.writerow(
++        "n seed case arm full worst missed ms none partial roofmiss eligible weak".split()
++    )
++    with ThreadPoolExecutor(6) as pool:
++        for rows in pool.map(
++            run,
++            product(
++                [8, 16, 24, 32, 40],
++                range(int(sys.argv[3]), int(sys.argv[3]) + int(sys.argv[4])),
++                ["ordinary", "joint"],
++            ),
++        ):
++            writer.writerows(rows)
++            sys.stdout.flush()
+--- a/tools/coverage/live.py
++++ b/tools/coverage/live.py
+@@ -101,7 +101,9 @@
+             if time.monotonic() >= due:
+                 del pending[data]
+                 last = max(last + 1, int(time.time()))
+-                retry = seal(key, o.name, text, last)
++                retry = seal(
++                    key, o.name, text, last, extended=getattr(o, "long_text", False)
++                )
+                 seen.append(retry[2:])
+                 print(
+                     "Retry queued on", submit(ports, sorted(active), retry), flush=True
+@@ -118,7 +120,9 @@
+                 raise ValueError("Use /send TEXT, /code WORD or /quit")
+             text = line[6:].strip()
+             stamp = max(last + 1, int(time.time()))
+-            frame = seal(key, o.name, text, stamp)
++            frame = seal(
++                key, o.name, text, stamp, extended=getattr(o, "long_text", False)
++            )
+             check_size(o, frame)
+         except ValueError as exc:
+             print(exc, file=sys.stderr)
+--- /dev/null
++++ b/tools/coverage/multipart.py
+@@ -0,0 +1,46 @@
++"""Optional numbered, independently readable group text. Caller supplies unique ID."""
++
++import re
++from roof import seal, unseal
++
++
++def parts(name, text, mid):
++    if not re.fullmatch("[0-9a-f]{8}", mid) or not text.strip() or "\0" in text:
++        raise ValueError("invalid message")
++    limit = 57 - len(name.encode()) - len("[12345678 1/9] ")
++    chunks = [""]
++    for c in text:
++        if len(c.encode()) > limit:
++            raise ValueError("name too long")
++        if len((chunks[-1] + c).encode()) > limit:
++            chunks.append("")
++        chunks[-1] += c
++    if len(chunks) > 9:
++        raise ValueError("more than nine parts")
++    return [f"[{mid} {i+1}/{len(chunks)}] {v}" for i, v in enumerate(chunks)]
++
++
++def join(key, frames):
++    chunks = {}
++    header = None
++    for data in frames:
++        v = unseal(key, data)
++        if not v:
++            raise ValueError("invalid frame")
++        m = re.fullmatch(r"([^:]+): \[([0-9a-f]{8}) ([1-9])/([1-9])\] (.+)", v[1], re.S)
++        if not m:
++            raise ValueError("invalid header")
++        name, mid, i, n, body = m.groups()
++        if (
++            header
++            and header != (name, mid, n)
++            or i > n
++            or chunks.setdefault(i, body) != body
++        ):
++            raise ValueError("mixed or conflicting parts")
++        header = name, mid, n
++    return (
++        "".join(chunks[k] for k in sorted(chunks))
++        if header and len(chunks) == int(header[2])
++        else None
++    )
+--- /dev/null
++++ b/tools/coverage/retune.py
+@@ -0,0 +1,28 @@
++"""Single synthesized receive stream. B uses time-shifted bursts at same sites."""
++
++from collections import defaultdict
++from bisect import bisect_right
++
++
++def schedule(path, output, end, dwell, shift, gap=50):
++    data = defaultdict(list)
++    for line in path.read_text().splitlines():
++        t, i, p, c = line.split()
++        data[i].append((int(t), float(p), int(c)))
++    with output.open("w") as f:
++        for i, rows in data.items():
++            times = [r[0] for r in rows]
++            events = set(times) | {(t - shift) % end for t in times} | {0, end - shift}
++            if dwell:
++                for t in range(dwell, end, dwell):
++                    events.update([t, t + gap])
++            last = None
++            for t in sorted(events):
++                if t >= end:
++                    continue
++                b = not dwell or (t // dwell) % 2
++                idx = bisect_right(times, (t + shift) % end if b else t) - 1
++                state = rows[idx][1:] if idx >= 0 else (0.0, 0)
++                if state != last:
++                    print(t, i, *state, file=f)
++                    last = state
+--- a/tools/coverage/roof.py
++++ b/tools/coverage/roof.py
+@@ -26,6 +26,11 @@
+ def size_options(parser):
+     group = parser.add_mutually_exclusive_group()
+     group.add_argument(
++        "--long-text",
++        action="store_true",
++        help="Allow 121 UTF-8 bytes including name. Requires extended USB firmware",
++    )
++    group.add_argument(
+         "--short", action="store_true", help="At most 41 UTF-8 bytes of name plus text"
+     )
+     group.add_argument(
+@@ -38,7 +43,9 @@
+ 
+ def check_size(opts, frame):
+     limit = getattr(opts, "compact", None) or (
+-        48 if getattr(opts, "short", False) else 64
++        128
++        if getattr(opts, "long_text", False)
++        else 48 if getattr(opts, "short", False) else 64
+     )
+     if len(frame) > limit + 5:
+         raise ValueError(
+@@ -46,17 +53,17 @@
+         )
+ 
+ 
+-def seal(key, name, message, stamp):
++def seal(key, name, message, stamp, *, extended=False):
+     body = stamp.to_bytes(4, "little") + b"\0" + f"{name}: {message}".encode()
+     if (
+         not name.strip()
+         or ":" in name
+         or not message.strip()
+-        or len(body) > 64
++        or len(body) > (128 if extended else 64)
+         or b"\0" in body[5:]
+     ):
+         raise ValueError(
+-            "Use a name without colons and 57 bytes total for name and message"
++            f"Use a name without colons and {121 if extended else 57} bytes total for name and message"
+         )
+     enc = AES.new(key, AES.MODE_ECB).encrypt(
+         body.ljust((len(body) + 15) // 16 * 16, b"\0")
+@@ -140,7 +147,7 @@
+         if message is not None and now >= next_send:
+             stamp = max(int(time.time()), last_stamp + 1)
+             try:
+-                frame = seal(key, opts.name, message, stamp)
++                frame = seal(key, opts.name, message, stamp, extended=opts.long_text)
+                 check_size(opts, frame)
+             except ValueError as e:
+                 print(e, flush=True)
+--- /dev/null
++++ b/tools/coverage/selective.py
+@@ -0,0 +1,19 @@
++"""Conservative directed coverage overlap, based on prior receiver observations."""
++
++
++def choose(heard, roofs):
++    active = set(roofs)
++    for r in sorted(roofs, reverse=True):
++        others = active - {r}
++        if len(heard[r]) < 3:
++            continue
++        if not any(
++            j in heard[r]
++            and r in heard[j]
++            and len(heard[j] & heard[r]) >= 0.8 * len(heard[r])
++            for j in others
++        ):
++            continue
++        if all(sum(k in heard[j] for j in others) >= 2 for k in heard[r]):
++            active.remove(r)
++    return set(roofs) - active
+--- /dev/null
++++ b/tools/coverage/test_full.py
+@@ -0,0 +1,71 @@
++import os, unittest
++from multipart import parts, join
++from roof import seal, command, channel, unseal
++from test_live import bridge
++from selective import choose
++
++
++class Full(unittest.TestCase):
++    def test_fragments(self):
++        text = "🌲  water here. " * 12
++        frames = [
++            seal(bytes(16), "H01", x, 1)[2:] for x in parts("H01", text, "abcd1234")
++        ]
++        self.assertEqual(join(bytes(16), frames[::-1] + frames), text)
++        self.assertIsNone(join(bytes(16), frames[1:]))
++        with self.assertRaises(ValueError):
++            join(
++                bytes(16),
++                frames + [seal(bytes(16), "H01", "[abcd1234 1/1] bad", 1)[2:]],
++            )
++
++    def test_unique(self):
++        links = {i: set(range(8)) - {i} for i in range(4)}
++        links[3].add(99)
++        self.assertNotIn(3, choose(links, range(4)))
++        self.assertTrue(choose(links, range(4)))
++
++    def test_size(self):
++        with self.assertRaises(ValueError):
++            seal(bytes(16), "A", "x" * 121, 0, extended=True)
++        with self.assertRaises(ValueError):
++            seal(bytes(16), "A", "x" * 120, 0)
++
++    @unittest.skipUnless(os.getenv("MCRS_BRIDGE"), "needs host")
++    def test_max(self):
++        key = bytes(16)
++        with bridge(1) as port:
++            self.assertEqual(command(port, "open " + channel(key).hex()), "ok")
++            f = seal(key, "A", "x" * 120, 1, extended=True)
++            self.assertEqual(len(f), 133)
++            self.assertEqual(command(port, "send " + f.hex()), "queued")
++            self.assertEqual(unseal(key, f[2:])[1], "A: " + "x" * 120)
++
++
++class Reply(unittest.IsolatedAsyncioTestCase):
++    async def test_strict(self):
++        from test_tools import Radio, Event, EventType
++        import io, checkin
++
++        roster = {"A": "01" * 32, "B": "02" * 32}
++        items = checkin.plan(roster, "Checking in", True)
++        radio = Radio(roster.values())
++
++        def answer(code, pkt):
++            radio.ack(code)
++            k = pkt[7:13].hex()
++            tag = items[k]["tag"] if k.startswith("01") else "wrong"
++            radio.handlers[EventType.CONTACT_MSG_RECV](
++                Event(
++                    EventType.CONTACT_MSG_RECV,
++                    {"pubkey_prefix": k, "text": "OK " + tag},
++                )
++            )
++
++        radio.answer = answer
++        ok = await checkin.deliver(
++            radio, items, spacing=0, wait=0, archive=io.StringIO(), require_reply=True
++        )
++        self.assertFalse(ok)
++        self.assertEqual([v["attempts"] for v in items.values()], [1, 2])
++        self.assertTrue(all(v["radio"] for v in items.values()))

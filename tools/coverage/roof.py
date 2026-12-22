@@ -26,6 +26,11 @@ def channel(key):
 def size_options(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
+        "--long-text",
+        action="store_true",
+        help="Allow 121 UTF-8 bytes including name. Requires extended USB firmware",
+    )
+    group.add_argument(
         "--short", action="store_true", help="At most 41 UTF-8 bytes of name plus text"
     )
     group.add_argument(
@@ -38,7 +43,9 @@ def size_options(parser):
 
 def check_size(opts, frame):
     limit = getattr(opts, "compact", None) or (
-        48 if getattr(opts, "short", False) else 64
+        128
+        if getattr(opts, "long_text", False)
+        else 48 if getattr(opts, "short", False) else 64
     )
     if len(frame) > limit + 5:
         raise ValueError(
@@ -46,17 +53,17 @@ def check_size(opts, frame):
         )
 
 
-def seal(key, name, message, stamp):
+def seal(key, name, message, stamp, *, extended=False):
     body = stamp.to_bytes(4, "little") + b"\0" + f"{name}: {message}".encode()
     if (
         not name.strip()
         or ":" in name
         or not message.strip()
-        or len(body) > 64
+        or len(body) > (128 if extended else 64)
         or b"\0" in body[5:]
     ):
         raise ValueError(
-            "Use a name without colons and 57 bytes total for name and message"
+            f"Use a name without colons and {121 if extended else 57} bytes total for name and message"
         )
     enc = AES.new(key, AES.MODE_ECB).encrypt(
         body.ljust((len(body) + 15) // 16 * 16, b"\0")
@@ -140,7 +147,7 @@ def session(port, opts, key):
         if message is not None and now >= next_send:
             stamp = max(int(time.time()), last_stamp + 1)
             try:
-                frame = seal(key, opts.name, message, stamp)
+                frame = seal(key, opts.name, message, stamp, extended=opts.long_text)
                 check_size(opts, frame)
             except ValueError as e:
                 print(e, flush=True)

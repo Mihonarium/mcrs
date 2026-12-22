@@ -1,0 +1,600 @@
+diff --git a/repeater/src/repeater/sim/air.rs b/repeater/src/repeater/sim/air.rs
+index f976297..eab2355 100644
+--- a/repeater/src/repeater/sim/air.rs
++++ b/repeater/src/repeater/sim/air.rs
+@@ -15,6 +15,9 @@ pub(super) struct Air {
+     pub sense_symbols: u64,
+     pub slow_db: f64,
+     pub background: u64,
++    // Optional receiver-specific total external power (mW) and CAD flag.
++    local: Vec<Vec<(u64, f64, bool)>>,
++    changes: Vec<u64>,
+     pub late_lock: bool,
+     seed: u64,
+     counters: Vec<u64>,
+@@ -90,6 +93,8 @@ impl Air {
+             sense_symbols: 0,
+             slow_db: 0.,
+             background: 0,
++            local: vec![Vec::new(); n],
++            changes: Vec::new(),
+             late_lock: false,
+             seed: seed ^ 0x8f21657aab203a54,
+             counters: vec![0; n],
+@@ -104,7 +109,39 @@ impl Air {
+     // Independent, fixed-grid bursts of external co-channel energy. Split at
+     // boundaries so the outcome doesn't depend on executor polling frequency.
+     const SLOT: u64 = 250;
++    pub fn load_external(&mut self, text: &str) {
++        assert_eq!(self.background, 0);
++        for line in text.lines() {
++            let mut cols = line.split_whitespace();
++            let t = cols.next().unwrap().parse::<u64>().unwrap();
++            let i = cols.next().unwrap().parse::<usize>().unwrap();
++            let power = cols.next().unwrap().parse::<f64>().unwrap();
++            let cad = cols.next().unwrap().parse::<u8>().unwrap();
++            assert!(cols.next().is_none() && cad <= 1 && (0.0..=1.0).contains(&power));
++            assert!(self.local[i].last().is_none_or(|r| r.0 < t));
++            self.local[i].push((t, power, cad != 0));
++            self.changes.push(t);
++        }
++        self.changes.sort_unstable();
++        self.changes.dedup();
++    }
++    fn external(&self, i: usize, t: u64) -> (f64, bool) {
++        let v = &self.local[i];
++        let k = v.partition_point(|x| x.0 <= t);
++        if k == 0 {
++            (0., false)
++        } else {
++            (v[k - 1].1, v[k - 1].2)
++        }
++    }
+     pub fn boundary(&self, t: u64) -> u64 {
++        if !self.changes.is_empty() {
++            return self
++                .changes
++                .get(self.changes.partition_point(|x| *x <= t))
++                .copied()
++                .unwrap_or(u64::MAX);
++        }
+         if self.background == 0 {
+             u64::MAX
+         } else {
+@@ -116,7 +153,7 @@ impl Air {
+             && uniform(self.seed ^ 0xda0d8d98 ^ (t / Self::SLOT)) < self.background as f64 / 1000.
+     }
+     pub fn busy(&self, i: usize, now: u64) -> bool {
+-        if self.interference(now) {
++        if self.interference(now) || (!self.changes.is_empty() && self.external(i, now).1) {
+             return true;
+         }
+         self.signals.iter().any(|s| {
+@@ -200,6 +237,14 @@ impl Air {
+             (0., 0, None)
+         };
+         let mut total = vec![background; nodes.len()];
++        if !self.changes.is_empty() {
++            for (i, entry) in total.iter_mut().enumerate() {
++                let (power, _) = self.external(i, t);
++                if power > 0. {
++                    *entry = (power, 1, None);
++                }
++            }
++        }
+         for s in &self.signals {
+             let (power, n, _) = &mut total[s.to];
+             *power += s.power;
+@@ -489,3 +534,21 @@ mod tests {
+         assert!(air.finish(0, &mut Stats::default(), false, 200).is_empty());
+     }
+ }
++
++#[test]
++fn local_interference_changes_only_the_intended_receiver() {
++    let mut a = Air::new(
++        9,
++        2,
++        crate::app::config::AppConfig::generated_defaults([1; 32]).radio(),
++    );
++    a.load_external("10 0 1e-9 1\n15 1 1e-10 0\n20 0 0 0\n");
++    assert_eq!(a.boundary(9), 10);
++    assert_eq!(a.boundary(10), 15);
++    assert!(a.busy(0, 10));
++    assert!(!a.busy(1, 15));
++    assert!(!a.busy(0, 20));
++    assert_eq!(a.external(1, 15).0, 1e-10);
++    assert_eq!(a.external(0, 9).0, 0.);
++    assert_eq!(a.boundary(20), u64::MAX);
++}
+diff --git a/repeater/src/repeater/sim/scenarios.rs b/repeater/src/repeater/sim/scenarios.rs
+index a9acb9d..28405c1 100644
+--- a/repeater/src/repeater/sim/scenarios.rs
++++ b/repeater/src/repeater/sim/scenarios.rs
+@@ -291,6 +291,9 @@ fn report() {
+         for n in &m.nodes {
+             n.port.noise.set(noise)
+         }
++        if let Some(path) = env::var_os("MCRS_EXTERNAL") {
++            rf.load_external(&std::fs::read_to_string(path).unwrap());
++        }
+         m.air = Some(rf);
+     }
+     if let Some(path) = env::var_os("MCRS_EDGES") {
+diff --git a/tools/coverage/chirps.py b/tools/coverage/chirps.py
+new file mode 100644
+index 0000000..b70b79c
+--- /dev/null
++++ b/tools/coverage/chirps.py
+@@ -0,0 +1,147 @@
++"""Conditional LoRa payload experiment, complex baseband, one sample per chip."""
++
++import csv
++import sys
++
++import numpy as np
++
++M = 128
++B = 10
++K = np.arange(M)
++
++
++def chirp(x):
++    x = x % M
++    return np.exp(1j * np.pi * (x * x / M - x))
++
++
++REF = chirp(K)
++
++
++def book(r):
++    d = (np.arange(16)[:, None] >> np.arange(4)) & 1
++    a, b, c, e = d.T
++    return np.column_stack(
++        [a, b, c, e]
++        + ([a ^ b ^ c ^ e] if r == 5 else [a ^ b ^ c, b ^ c ^ e, a ^ b ^ e, a ^ c ^ e])
++    )
++
++
++def encode(x, r):
++    cw = book(r)[x]
++    vals = np.stack(
++        [
++            cw[..., (i - np.arange(7) - 1) % 7, i] @ (1 << np.arange(6, -1, -1))
++            for i in range(r)
++        ],
++        axis=-1,
++    )
++    return (1 + np.bitwise_xor.reduce(vals[..., None] >> np.arange(7), axis=-1)) % M
++
++
++def lookup(r):
++    allbits = (np.arange(1 << r)[:, None] >> np.arange(r)) & 1
++    if r == 5:
++        return np.arange(32) % 16
++    dist = (allbits[:, None] != book(r)).sum(-1)
++    return np.where(dist.min(-1) <= 1, dist.argmin(-1), -1)
++
++
++def decode(bins, r):
++    v = (bins - 1) % M
++    v ^= v >> 1
++    w = sum(
++        ((v[..., i, None] >> (6 - (i - np.arange(7) - 1) % 7)) & 1) << i
++        for i in range(r)
++    )
++    return lookup(r)[w]
++
++
++def experiment(r, kind, sir, snr, seed, count):
++    rng = np.random.default_rng(seed)
++    x = rng.integers(16, size=(count, B, 7))
++    y = rng.integers(16, size=x.shape)
++    if kind in ("copy", "aligned", "offset", "byte"):
++        y = x.copy()
++        if kind == "byte":
++            y[:, 0, :2] ^= 15
++    bins = encode(x, r)
++    target = REF[(K + bins[..., None]) % M].reshape(count, -1)
++    n = target.shape[1]
++    t = np.arange(n)
++    delay = rng.uniform(0, M, (count, 1))
++    df = rng.uniform(-0.005, 0.005, (count, 1)) * 910.525e3 / 62500
++    if kind in ("aligned", "offset"):
++        delay *= 0
++    if kind == "aligned":
++        df *= 0
++    u = t - delay
++    other = encode(y, r).reshape(count, -1)
++    symbols = np.take_along_axis(other, np.floor(u / M).astype(int), axis=1)
++    z = chirp(u + symbols) * np.exp(2j * np.pi * (df * t + rng.random((count, 1))))
++    if kind.startswith("burst"):
++        length = int(kind[5:])
++        start = rng.integers(n - length + 1, size=(count, 1))
++        z *= (t >= start) & (t < start + length)
++    if kind == "noise":
++        z *= 0
++    a = (
++        target
++        + z * 10 ** (-sir / 20)
++        + (rng.normal(size=z.shape) + 1j * rng.normal(size=z.shape))
++        * 10 ** (-snr / 20)
++        / np.sqrt(2)
++    )
++    est = np.abs(np.fft.fft(a.reshape(*bins.shape, M) * REF.conj(), axis=-1)).argmax(-1)
++    return ((decode(est, r) == x).all(axis=(1, 2)).sum(), (est != bins).sum())
++
++
++def check():
++    for r in (5, 8):
++        x = np.arange(112).reshape(16, 1, 7) % 16
++        assert np.array_equal(decode(encode(x, r), r), x)
++        code = book(r) @ (1 << np.arange(r))
++        for bit in range(r):
++            if r == 8:
++                assert np.array_equal(lookup(r)[code ^ (1 << bit)], np.arange(16))
++        assert experiment(r, "noise", 0, 60, 87, 4) == (4, 0)
++
++
++if __name__ == "__main__":
++    check()
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "rate",
++            "kind",
++            "sir",
++            "snr",
++            "trials",
++            "recovered",
++            "symbol_errors",
++            "total_symbols",
++        ]
++    )
++    for kind in [
++        "noise",
++        "random",
++        "copy",
++        "aligned",
++        "offset",
++        "byte",
++        "burst32",
++        "burst128",
++        "burst256",
++    ]:
++        for snr in (3, -6):
++            for sir in [0] if kind == "noise" else [-6, -3, 0, 1, 3, 6]:
++                for r in (5, 8):
++                    s, e = np.sum(
++                        [
++                            experiment(r, kind, sir, snr, 391000 + j, 32)
++                            for j in range(16)
++                        ],
++                        axis=0,
++                    )
++                    w.writerow([r, kind, sir, snr, 512, s, e, 512 * r * B])
++                    sys.stdout.flush()
+diff --git a/tools/coverage/interference.py b/tools/coverage/interference.py
+new file mode 100644
+index 0000000..f2a348c
+--- /dev/null
++++ b/tools/coverage/interference.py
+@@ -0,0 +1,221 @@
++"""Matched host-only interference sensitivity study. Powers and rates are scenarios."""
++
++import csv
++import sys
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import numpy as np
++from berkeley import locations
++from display_site import masks, score
++from fallback import decode
++from houses import trial
++from link_budget import network
++
++
++def trace(root, n, seed, seconds, scale, f):
++    rng = np.random.default_rng(seed + 902100)
++    x, y, _ = locations(root, seed, n)
++    u, v, _ = locations(root, seed + 501000, 6)
++    end = int(seconds * 1000)
++    records = []
++    sources = []
++    for j in range(6):
++        km = np.maximum(0.05, 0.01508 * np.hypot(x - u[j], y - v[j]))
++        p = (
++            [22, 20, 17, 14, 20, 17][j]
++            - 132.41
++            - 32 * np.log10(km)
++            + rng.normal(0, 6, n)
++        )
++        power = np.concatenate([p - 10, p + 1])
++        cad = (power >= -120) & (j < 3)
++        mw = np.where(power >= -140, 10 ** (power / 10), 0)
++        t = 0
++        while True:
++            t += max(1, int(rng.exponential(20000 / scale)))
++            if t >= end:
++                break
++            start = t
++            for _ in range(1 if j < 3 else int(min(20, rng.geometric(0.24)))):
++                if start >= end:
++                    break
++                length = int(rng.integers(50, 401) if j < 3 else rng.integers(3, 41))
++                records.extend([(start, j, 1), (min(end, start + length), j, -1)])
++                start += length + int(rng.integers(2, 80))
++
++        sources.append((mw, cad))
++    active = np.zeros(6, int)
++    prev = np.zeros(2 * n)
++    busy = np.zeros(2 * n, bool)
++    last = 0
++    duty = np.zeros(2 * n)
++    from itertools import groupby
++
++    for t, group in groupby(sorted(records), lambda x: x[0]):
++        duty += (t - last) * (prev >= 1e-12)
++        last = t
++        for _, j, delta in group:
++            active[j] += delta
++        power = active @ np.array([s[0] for s in sources])
++        flag = (active @ np.array([s[1] for s in sources])) > 0
++        for i in np.flatnonzero((power != prev) | (flag != busy)):
++            f.write(f"{t} {i} {power[i]:.10g} {int(flag[i])}\n")
++        prev, busy = power, flag
++    assert not active.any()
++    return np.mean(duty[:n]) / end, np.mean(duty[n:]) / end
++
++
++def run(job):
++    exe, root, n, seed, pace, mode = job
++    sec = n * (30 if pace == "quiet" else 5)
++    loss = 20 if mode == "legacy" else 0
++    bg = 20 if mode in ["legacy", "zero"] else 0
++    scan = 5 if mode in ["legacy", "zero", "clean", "local5"] else 21
++    case = {"walls": "high_indoor", "lower": "default", "noise": "high_loud"}.get(
++        mode, "high_tx"
++    )
++    opts = {
++        "MCRS_SIM": f"{2 * n} {2 * n} {sec} {sec} {loss} 30 0 {seed + 200000} {n} 100 500 0 1 0 0 48 0 0",
++        "MCRS_RF": f"{'-109' if mode == 'noise' else '-115'} 6 1 4 3 0 5",
++        "MCRS_RETRY": "echo",
++        "MCRS_LENGTHS": "32",
++        "MCRS_CHANNEL": f"3 3 {bg} 1",
++        "MCRS_SCAN": str(scan),
++    }
++    if mode == "sense8":
++        opts["MCRS_CHANNEL"] = "8 3 0 1"
++    if mode == "hold3":
++        opts["MCRS_RF"] = "-115 6 3 4 3 0 5"
++    if mode == "hold0":
++        opts["MCRS_RF"] = "-115 6 0 4 3 0 5"
++    if mode == "acq3":
++        opts["MCRS_RF"] = "-115 3 1 4 3 0 5"
++    if mode == "static":
++        opts["MCRS_CHANNEL"] = "3 0 0 1"
++        opts["MCRS_RF"] = "-115 6 1 4 0 0 5"
++    edges = network(root, n, seed, case)
++    if mode == "slope":
++        from berkeley import terrain
++
++        x, y, _ = locations(root, seed, n)
++        a, b, m, bias = terrain(root, n, seed)
++        i, j = a % n, b % n
++        km = np.maximum(0.025, 0.01508 * np.hypot(x[i] - x[j], y[i] - y[j]))
++        mean = (
++            m
++            + 122.5
++            - 132.41
++            + 16.2 * np.log10(km)
++            + np.where(a < n, 0, 1)
++            + np.where(b < n, 0, 1)
++        )
++        f = np.maximum(-159, np.rint(mean + np.where(a < n, 14, 22) + bias)).astype(int)
++        g = np.maximum(-159, np.rint(mean + np.where(b < n, 14, 22) - bias)).astype(int)
++        edges = "".join(
++            f"{i} {j} {u} {v}\n"
++            for i, j, u, v in zip(a, b, f, g, strict=True)
++            if max(u, v) >= -140
++        )
++    with tempfile.NamedTemporaryFile("w") as f:
++        duty = [0, 0]
++        if mode not in ["legacy", "zero", "clean", "scan"]:
++            duty = trace(root, n, seed, sec + 30, 4 if mode == "heavy" else 1, f)
++            f.flush()
++            opts["MCRS_EXTERNAL"] = f.name
++        rows = []
++        for arm in ["off", "cpp"]:
++            raw = trial(
++                (exe, n, "berkeley", seed + 200000, pace, arm),
++                edges,
++                opts,
++                capture=True,
++            )
++            d = decode(raw, n)
++            a, b = masks(d["seen"])
++            yieldrow = [
++                n,
++                seed,
++                pace,
++                arm,
++                mode,
++                *score(a, b, set()),
++                d["ms"],
++                d["retries"],
++                d["errors"],
++                *duty,
++            ]
++            rows.append(yieldrow)
++        return rows
++
++
++if __name__ == "__main__":
++    exe, root, path = sys.argv[1:4]
++    root = Path(root)
++    with open(path) as f:
++        seeds = [
++            int(r["seed"])
++            for r in csv.DictReader(f)
++            if r["n"] == "40" and r["pace"] == "quiet" and r["arm"] == "mcrs_retry"
++        ]
++    assert len(set(seeds)) == len(seeds) == 20
++    jobs = [
++        (exe, root, 40, s, "quiet", m)
++        for s in seeds
++        for m in [
++            "legacy",
++            "zero",
++            "clean",
++            "scan",
++            "local5",
++            "local",
++            "heavy",
++            "walls",
++            "lower",
++            "noise",
++        ]
++    ]
++    jobs.extend(
++        (exe, root, n, s, "random", m)
++        for n in [8, 24, 40]
++        for s in range(780100, 780120)
++        for m in ["legacy", "scan", "local", "heavy"]
++    )
++    if sys.argv[4:] == ["sensitivity"]:
++        jobs = [
++            (exe, root, 40, s, pace, m)
++            for pace, ss in [("quiet", seeds), ("random", range(780100, 780120))]
++            for s in ss
++            for m in ["sense8", "hold3", "hold0", "acq3", "static", "slope"]
++        ]
++    if sys.argv[4:] == ["fresh"]:
++        jobs = [
++            (exe, root, n, s, "random", m)
++            for n in [8, 24, 40]
++            for s in range(780100, 780120)
++            for m in ["lower", "noise", "walls", "local5"]
++        ]
++    with ThreadPoolExecutor(6) as pool:
++        w = csv.writer(sys.stdout)
++        w.writerow(
++            [
++                "n",
++                "seed",
++                "pace",
++                "arm",
++                "mode",
++                "full",
++                "worst",
++                "hits",
++                "none",
++                "ms",
++                "retries",
++                "errors",
++                "indoor120",
++                "roof120",
++            ]
++        )
++        for rows in pool.map(run, jobs):
++            w.writerows(rows)
++            sys.stdout.flush()
+diff --git a/tools/coverage/preamble_probe.py b/tools/coverage/preamble_probe.py
+new file mode 100644
+index 0000000..95da94b
+--- /dev/null
++++ b/tools/coverage/preamble_probe.py
+@@ -0,0 +1,79 @@
++"""Desired-bin persistence diagnostic. No actual SX1262 detector is claimed."""
++
++import csv
++import sys
++
++import numpy as np
++from chirps import REF, M, chirp
++
++
++def probe(sir, snr, delay, kind, seed):
++    rng = np.random.default_rng(seed)
++    count = 128
++    t = np.arange(8 * M)
++    shift = delay * M + rng.uniform(0, M, (count, 1))
++    u = t - shift
++    df = rng.uniform(-4552.625, 4552.625, (count, 1)) / 62500
++    bins = rng.integers(M, size=(count, 10))
++    which = (
++        0
++        if kind == "preamble"
++        else np.take_along_axis(bins, np.floor(u / M).astype(int), axis=1)
++    )
++    z = (
++        (u >= 0)
++        * chirp(u + which)
++        * np.exp(2j * np.pi * (df * t + rng.random((count, 1))))
++    )
++    a = (
++        REF[t % M]
++        + z * 10 ** (-sir / 20)
++        + (rng.normal(size=z.shape) + 1j * rng.normal(size=z.shape))
++        * 10 ** (-snr / 20)
++        / np.sqrt(2)
++    )
++    est = np.abs(np.fft.fft(a.reshape(count, 8, M) * REF.conj(), axis=-1)).argmax(-1)
++    return np.array(
++        [
++            np.any(
++                np.all(
++                    np.lib.stride_tricks.sliding_window_view(est == 0, k, axis=1),
++                    axis=-1,
++                ),
++                axis=1,
++            ).sum()
++            for k in [4, 6, 8]
++        ]
++    )
++
++
++if __name__ == "__main__":
++    w = csv.writer(sys.stdout)
++    w.writerow(
++        [
++            "interferer",
++            "sir",
++            "snr",
++            "delay_symbols_plus_uniform",
++            "trials",
++            "four",
++            "six",
++            "eight",
++        ]
++    )
++    for kind in ["preamble", "payload"]:
++        for sir in [-6, -3, 0, 3, 6]:
++            for snr in [-6, 3]:
++                for d in [0, 2, 4, 6, 8]:
++                    w.writerow(
++                        [
++                            kind,
++                            sir,
++                            snr,
++                            d,
++                            1024,
++                            *sum(
++                                probe(sir, snr, d, kind, 415500 + j) for j in range(8)
++                            ),
++                        ]
++                    )
+diff --git a/tools/rings/compare.sh b/tools/rings/compare.sh
+index 406cfe3..8b1afd6 100755
+--- a/tools/rings/compare.sh
++++ b/tools/rings/compare.sh
+@@ -25,6 +25,7 @@ exe=$(python3 -c 'import json,sys
+ [path]=[x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")]
+ print(path)' < "$work/build.jsonl")
+ cd "$root"
++if [[ ${1:-} == interference ]]; then shift; python3 tools/coverage/interference.py "$exe" "$@"; exit 0; fi
+ if [[ ${1:-} == fallback ]]; then
+     shift
+     python3 tools/coverage/fallback.py "$exe" "$@"

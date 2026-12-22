@@ -1,0 +1,15 @@
+# Loss audit for well-connected 40-home layouts
+
+Use BASE.md for the input data and host build. Apply fallback.patch as in BASE.md. From this directory, with PYTHONPATH set to the patched repository's tools/coverage directory and LD_LIBRARY_PATH pointing to the directory containing libstock.so, run
+
+    python study.py "$EXE" /tmp/berk . >results.csv
+    python twice.py "$EXE" /tmp/berk . >twice.csv
+    python report.py
+
+The two sweeps use the 20 matched 40-home seeds in nice.csv. off means MCRS congestion off, cpp is the upstream relay fixture. Base uses the prior quiet schedule with 32-byte ciphertext and one fresh retry only on no echo. One new original every 30 seconds. Deadline is measured from each submission. noloss removes the independent post-decode drop only. nobg removes the modeled background interference only. both removes both. nofade removes slow and packet fading only. ideal removes both losses and fading but leaves competing transmissions, capture and receiver timing. These are model sensitivities. Changing events also changes future transmissions and random draws.
+
+random uses uniform starts over 200 seconds. Numeric modes use fixed spacing in seconds. short uses 16-byte ciphertext with a maximum of nine combined UTF-8 bytes of sender name and text. twice and twiceshort keep the 30-second spacing and send every original again with a fresh ID after 8–16 seconds. Actual recipients may see duplicates. No firmware or radio changes. Do not extrapolate the duplicate strategy to busy channels.
+
+Each JSON contains missed indoor deliveries for one base trial with all modeled neighbor transmissions to the missed client. Each copy shows signal dBm, transmitter index, reception outcome before independent loss, and packet ID. 0–39 are clients, 40–79 their roofs. roof indicates timely receipt at that household's roof with a 500 ms allowance for local display. A clean or captured frame absent from the delivery log can be checked against the 2% random gate in repeater/src/repeater/sim/mod.rs. The deadline can also exclude late frames. Report columns after trial count are complete %, mean worst-house %, individual %, summed TX seconds per original, fraction of perfect rounds, mean count with no recipients, complete % including wired roof, mean MCRS error count.
+
+For the additional five-second spacing comparison run python busy.py "$EXE" /tmp/berk . >busy.csv before report.py. Run python verify.py "$EXE" /tmp/berk . >verify.csv to reproduce the 20 .trace files for audit.py. Run python audit.py from the data directory. Run report.py last. The 640 scored cases reuse 20 topologies selected from the prior connected layout study. The quiet baseline reproduces 767 complete deliveries from 800. In the quiet twice arm every message arrived everywhere, including under the stock relay fixture. This is an exploratory test with correlated outcomes. No assumption of perfect reliability follows from that result. At five-second spacing, duplicate sends can interact with the next check-ins. The study counts first receipt, without suppressing repeated text in actual chat apps. No changes to production firmware.

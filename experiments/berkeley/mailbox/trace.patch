@@ -1,0 +1,39 @@
+--- a/repeater/src/repeater/sim/board.rs
++++ b/repeater/src/repeater/sim/board.rs
+@@ -290,6 +290,10 @@
+     config.set_flood_defer(port.defer);
+     config.set_repeat_enabled(port.relay);
+     let mut radio = Modem(port.clone(), config.radio());
++    if std::env::var_os("MCRS_MAIL").is_some() {
++        let key = config.identity().public_key();
++        std::println!("ADDR {} {:02x}{:02x}", port.id, key[0], key[1]);
++    }
+     let ctx = AppContext::new(board, config, flash);
+     if let Ok(spec) = std::env::var("MCRS_STANDBY") {
+         let mut fields = spec.split_whitespace();
+--- a/repeater/src/repeater/sim/mod.rs
++++ b/repeater/src/repeater/sim/mod.rs
+@@ -381,6 +381,9 @@
+                     if std::env::var_os("MCRS_PATH_LOG").is_some() && start > 2 {
+                         let path = data[2..start].iter().map(|b| format!("{b:02x}")).collect::<String>();
+                         std::println!("PATH {} {path}", 1 + (data[1] >> 6));
++                    }
++                    if std::env::var_os("MCRS_MAIL").is_some() && data[0] == 0x16 && start > 2 {
++                        std::println!("TRANSIT");
+                     }
+                     let body = data[start..]
+                         .iter()
+--- a/repeater/src/repeater/sim/scenarios.rs
++++ b/repeater/src/repeater/sim/scenarios.rs
+@@ -781,7 +781,10 @@
+                 .collect();
+             assert!(
+                 matches!(bytes[0], 0x15 | 0x16 | 0x19 | 0x1a)
+-                    && bytes[1] == 0
++                    && (bytes[1] == 0 || (env::var_os("MCRS_MAIL").is_some()
++                        && bytes[0] == 0x16 && bytes[1] >> 6 == 1
++                        && bytes[1] & 63 <= 16
++                        && bytes.len() >= 21 + 2 * usize::from(bytes[1] & 63)))
+                     && Packet::decode(&bytes).is_ok()
+             );
+             assert!(env::var_os("STOCK").is_none() || !m.nodes[i].port.relay);

@@ -1,0 +1,31 @@
+off misses 1946 excluding roof heard 1946
+0 0 9 350 8 9
+1 4 38 1450 22 38
+5 19 2 61 0 2
+20 34 0 0 0 0
+35 40 751 85 0 82
+miss 39 30 1170 Counter({1: 18, 2: 12}) Counter({'captured': 18, 'sync': 15, 'half_duplex': 5, 'clean': 4}) [(0, 30)]
+miss 30 18 663 Counter({1: 13, 2: 5}) Counter({'captured': 15, 'sync': 5, 'half_duplex': 2, 'clean': 1}) [(0, 11), (1, 5), (3, 1), (4, 1)]
+miss 2 4 34 Counter({1: 4}) Counter({'captured': 4}) [(37, 2), (36, 1), (9, 1)]
+miss 1 79 79 Counter({1: 74, 2: 5}) Counter({'clean': 40, 'captured': 37, 'sync': 6, 'half_duplex': 1}) [(38, 77), (37, 2)]
+no relay Counter({('sync', 'sync'): 5, ('half_duplex', 'half_duplex'): 2, ('sync', 'half_duplex'): 1, ('half_duplex', 'sync'): 1})
+cpp misses 1718 excluding roof heard 1716
+0 0 15 585 15 15
+1 4 26 984 11 26
+5 19 3 81 0 3
+20 34 0 0 0 0
+35 40 756 68 0 68
+miss 39 26 1014 Counter({2: 16, 1: 10}) Counter({'sync': 27, 'captured': 9, 'half_duplex': 4, 'clean': 2}) [(0, 26)]
+miss 30 16 589 Counter({1: 15, 2: 1}) Counter({'captured': 15, 'sync': 2}) [(0, 9), (1, 5), (4, 1), (2, 1)]
+miss 2 2 47 Counter({1: 2}) Counter({'captured': 2}) [(5, 1), (17, 1)]
+miss 1 68 68 Counter({1: 63, 2: 5}) Counter({'captured': 40, 'clean': 28, 'sync': 5}) [(38, 66), (39, 2)]
+no relay Counter({('sync', 'sync'): 12, ('sync', 'half_duplex'): 1, ('half_duplex', 'half_duplex'): 1, ('half_duplex', 'sync'): 1})
+wins loss tie Counter({0: 683, 1: 67, -1: 50}) 1244 -1016
+(39, 780119, 10, (39, 0, 2, ['half_duplex', 'half_duplex'], 0, True, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780117, 2, (39, 1, 1, ['captured'], 0, False, 39), (0, 40, 1, ['clean'], 39, False, 0))
+(39, 780116, 3, (39, 0, 2, ['sync', 'sync'], 0, True, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780114, 26, (39, 0, 2, ['sync', 'sync'], 0, True, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780112, 6, (39, 0, 2, ['sync', 'sync'], 0, True, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780111, 32, (39, 1, 1, ['captured'], 0, False, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780111, 31, (39, 1, 1, ['captured'], 0, False, 39), (0, 40, 1, ['captured'], 39, False, 0))
+(39, 780110, 14, (39, 1, 2, ['sync', 'captured'], 0, True, 39), (0, 40, 2, ['sync', 'captured'], 39, True, 0))

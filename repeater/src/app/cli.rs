@@ -21,7 +21,7 @@ use mcrs_protocol::{
     TextMessagePlaintext, TextType,
 };
 
-const LINE_BUFFER_LEN: usize = 160;
+const LINE_BUFFER_LEN: usize = 276;
 const REMOTE_CLI_REPLY_MAX_LEN: usize = 160;
 const REMOTE_CLI_PREFIX: &str = "cli ";
 const ANON_REQ_TYPE_REGIONS: u8 = 0x01;
@@ -37,6 +37,7 @@ const FIRMWARE_VERSION: &str = concat!("MCRS ", env!("MESHCORE_FIRMWARE_VERSION"
 pub struct Cli {
     line: [u8; LINE_BUFFER_LEN],
     len: usize,
+    overflow: bool,
     last_was_carriage_return: bool,
 }
 
@@ -71,6 +72,7 @@ impl Cli {
         Self {
             line: [0; LINE_BUFFER_LEN],
             len: 0,
+            overflow: false,
             last_was_carriage_return: false,
         }
     }
@@ -117,6 +119,7 @@ impl Cli {
                 self.len += 1;
             }
             _ => {
+                self.overflow = true;
                 warn!("CLI: line too long");
                 self.len = 0;
             }
@@ -128,6 +131,10 @@ impl Cli {
         &mut self,
         context: &AppContext<P, S>,
     ) -> Option<CliResponse> {
+        if core::mem::take(&mut self.overflow) {
+            self.len = 0;
+            return None;
+        }
         if self.len == 0 {
             return None;
         }

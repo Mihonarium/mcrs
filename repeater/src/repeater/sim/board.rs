@@ -291,6 +291,13 @@ pub(super) async fn run(port: Rc<Port>, mut flash: Flash) {
     config.set_repeat_enabled(port.relay);
     let mut radio = Modem(port.clone(), config.radio());
     let ctx = AppContext::new(board, config, flash);
+    if let Ok(spec) = std::env::var("MCRS_STANDBY") {
+        let mut fields = spec.split_whitespace();
+        let channel = fields.next().unwrap().parse::<u8>().unwrap();
+        if port.relay && fields.any(|v| v.parse::<usize>().unwrap() == port.id) {
+            ctx.control.roof.sim_standby(channel);
+        }
+    }
     if port.relay && std::env::var("MCRS_ECHO_GUARD").is_ok() {
         ctx.control.roof.guard(true);
     }

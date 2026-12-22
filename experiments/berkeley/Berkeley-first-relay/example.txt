@@ -1,0 +1,10 @@
+[(2, 183718, 183883), (42, 184433, 184598)] Counter({'weak': 21, 'sync': 13, 'half_duplex': 2}) [(57, -109.6, 'half_duplex'), (40, -113.6, 'sync'), (44, -113.7, 'sync'), (54, -114.2, 'sync')]
+36 68 184242 184407
+36 58 184333 184498
+36 57 184428 184593
+36 74 184428 184603
+36 77 184428 184593
+36 52 184486 184651
+36 70 184519 184684
+2 42 184433 184598
+Counter({('off', 1, False): 18, ('cpp', 0, True): 15, ('cpp', 1, False): 10, ('off', 0, True): 8, ('off', 1, True): 4, ('cpp', 1, True): 1}) defaultdict(<class 'collections.Counter'>, {'cpp': Counter({'weak': 222, 'sync': 87, 'half_duplex': 4, 'data': 3}), 'off': Counter({'weak': 438, 'sync': 180, 'half_duplex': 45, 'data': 9})})
