@@ -1284,6 +1284,47 @@ mod tests {
         (ctx, app)
     }
     #[test]
+    fn save_priority_and_recovery() {
+        let (_, mut a) = pair(1);
+        let (_, b) = pair(2);
+        let empty = a.important(&[]);
+        add(&mut a, &b);
+        let saved = a.important(&[]);
+        assert_ne!(empty, saved);
+        let first = a.snapshot(1, &[]).unwrap();
+        a.contacts[0].record[132..148].fill(8);
+        a.contacts[0].set_path(Some(&Path::empty()), 100);
+        a.contacts[0].since = 102;
+        a.inbox.push_back(vec![17; 12]);
+        assert_eq!(saved, a.important(&[]));
+        assert_ne!(saved, a.important(&[1; 27]));
+        a.channels[0].key[0] ^= 1;
+        assert_ne!(saved, a.important(&[]));
+        a.channels[0].key[0] ^= 1;
+        a.contacts[0].record[34] ^= 1;
+        assert_ne!(saved, a.important(&[]));
+        let second = a.snapshot(2, &[]).unwrap();
+        for n in (0..store::SIZE)
+            .step_by(256)
+            .chain([4, 8, store::SIZE - 4, store::SIZE - 1])
+        {
+            let mut cut = vec![255; store::SIZE];
+            cut[..n].copy_from_slice(&second[..n]);
+            let mut banks = store::Banks::default();
+            banks.inspect(0, &cut);
+            assert_eq!(banks.blocked, n == 4);
+            assert_eq!(banks.newest, None);
+            banks.inspect(1, &first);
+            assert_eq!(banks.newest, Some((1, 1)));
+        }
+        let mut banks = store::Banks::default();
+        banks.inspect(0, &second);
+        banks.inspect(1, &first);
+        assert_eq!(banks.newest, Some((2, 0)));
+        banks.inspect(1, &vec![1; store::SIZE]);
+        assert!(banks.blocked);
+    }
+    #[test]
     fn oversized_hint_does_not_block_commands() {
         let (_, mut a) = pair(1);
         a.push(vec![0x8a; 148]);

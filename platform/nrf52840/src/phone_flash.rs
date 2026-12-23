@@ -9,7 +9,7 @@ use mcrs_repeater::app::{
     AppContext,
     companion::{
         Companion,
-        store::{SIZE, fingerprint, valid},
+        store::{Banks, Pace, SIZE, fingerprint, valid},
     },
 };
 use nrf_softdevice::{Flash, Softdevice};
@@ -36,32 +36,25 @@ pub fn init(
 ) -> bool {
     let mut flash = Flash::take(sd);
     let mut buf = vec![0; SIZE];
-    let mut seq = 0;
-    let mut bank = 1;
-    let mut blank = true;
+    let mut banks = Banks::default();
     for (i, addr) in BANK.iter().enumerate() {
         if flash.read(*addr, &mut buf).is_err() {
-            return false;
+            banks.blocked = true;
+            break;
         }
-        blank &= buf.iter().all(|b| *b == 255);
-        if let Some((n, _)) = valid(&buf)
-            && n > seq
-        {
-            seq = n;
-            bank = i
-        }
+        banks.inspect(i, &buf);
     }
-    if !blank {
-        if seq == 0 || flash.read(BANK[bank], &mut buf).is_err() {
-            return false;
-        }
-        let Some(data) = app.restore(&buf) else {
-            return false;
+    let (seq, bank) = banks.newest.unwrap_or((0, 1));
+    if banks.newest.is_some() {
+        let restored = if flash.read(BANK[bank], &mut buf).is_ok()
+            && valid(&buf).is_some_and(|(s, _)| s == seq)
+        {
+            app.restore(&buf).filter(|b| matches!(b.len(), 0 | 27))
+        } else {
+            None
         };
+        let Some(data) = restored else { return false };
         if !data.is_empty() {
-            if data.len() != 27 {
-                return false;
-            }
             let id = MasterId {
                 ediv: u16::from_le_bytes([data[0], data[1]]),
                 rand: data[2..10].try_into().unwrap(),
@@ -73,15 +66,19 @@ pub fn init(
             critical_section::with(|cs| BOND.borrow(cs).set(Some((id, key))));
         }
     }
-    let previous = (!blank).then(|| fingerprint(&buf));
+    if banks.blocked {
+        defmt::warn!("Unrecognized or unreadable phone flash. Persistence disabled.");
+        ctx.phone.replace(Some(app));
+        return true;
+    }
+    let previous = banks.newest.map(|_| fingerprint(&buf));
     drop(buf);
+    let important = app.important(&bond());
+    let previous = previous.or_else(|| app.snapshot(1, &bond()).map(|d| fingerprint(&d)));
     ctx.phone.replace(Some(app));
-    // A SoftDevice flash future must never be cancelled. Own it in a
-    // dedicated task outside the cancellable radio and connection loops.
-    spawner.spawn(save(ctx, flash, bank, seq, previous).unwrap());
+    spawner.spawn(save(ctx, flash, bank, seq, previous, important).unwrap());
     true
 }
-
 #[repr(align(4))]
 struct Aligned([u8; 256]);
 async fn persist(flash: &mut Flash, addr: u32, data: &[u8]) -> bool {
@@ -116,9 +113,26 @@ async fn save(
     mut bank: usize,
     mut seq: u32,
     mut previous: Option<[u8; 32]>,
+    mut important: [u8; 32],
 ) {
+    let mut pace = Pace::new();
+    let mut slow_check = 21600;
+    let mut retry = 0;
+    let start = embassy_time::Instant::now();
     loop {
-        Timer::after_secs(120).await;
+        Timer::after_secs(30).await;
+        let seconds = start.elapsed().as_secs();
+        let bond = bond();
+        let Some(now) = ctx.phone.borrow().as_ref().map(|a| a.important(&bond)) else {
+            continue;
+        };
+        let urgent = now != important;
+        if seconds < retry || (!urgent && seconds < slow_check) {
+            continue;
+        }
+        if !urgent {
+            slow_check = seconds + 1800;
+        }
         let Some(next) = seq.checked_add(1) else {
             return;
         };
@@ -126,7 +140,7 @@ async fn save(
             .phone
             .borrow()
             .as_ref()
-            .and_then(|a| a.snapshot(next, &bond()))
+            .and_then(|a| a.snapshot(next, &bond))
         else {
             continue;
         };
@@ -134,11 +148,19 @@ async fn save(
         if previous == Some(signature) {
             continue;
         }
+        if !pace.attempt(seconds, urgent) {
+            retry = seconds + 300;
+            continue;
+        }
         if persist(&mut flash, BANK[1 - bank], &data).await {
             bank = 1 - bank;
             seq = next;
             previous = Some(signature);
+            important = now;
+            pace.committed(seconds);
+            slow_check = seconds + 21600;
         } else {
+            retry = seconds + 300;
             defmt::warn!("BLE snapshot failed");
         }
     }

@@ -26,7 +26,7 @@ python3 ../../tools/check_p1_ble.py target/thumbv7em-none-eabi/release/mcrs-sola
 cargo build --locked --release --bin mcrs-solar-p1
 ```
 
-The checker examines the ELF layout and five interrupt vectors. It cannot prove SoftDevice runtime RAM requirements, boot, radio safety or device compatibility. No image conversion or flashing is performed.
+The checker examines the ELF layout and six interrupt vectors. It cannot prove SoftDevice runtime RAM requirements, boot, radio safety or device compatibility. No image conversion or flashing is performed.
 
 ## What the phone can do
 
@@ -58,7 +58,9 @@ Replace the feature list in the BLE command above. Keep all additions off initia
 | ble-admin,ble-radio | Allows temporary radio parameters and power changes after boot on 902–928 MHz. The entire nominal bandwidth must fit, and boot power is the ceiling. |
 | ble-store,ble-admin,ble-radio | All three additions, with ble implied. Use --store for the checker. |
 
-Storage checkpoints changed state at 120-second intervals using S140 flash calls, readback and a final commit word. **Plaintext at rest**, including channel keys, bond material and unread messages. A power cut can lose changes or replay delivered messages. An interrupted first save or unrecognized nonblank data with no valid bank can leave the device idle. Never erase unknown pages to get past that check. Firmware installation can overwrite the journal. The clock, cached adverts, pending requests, receipts and live sessions are volatile. Validate flash wear, stack space, watchdog timing and recovery on a sacrificial bench device before enabling storage outdoors.
+**Storage is opt-in and plaintext at rest**, including channel keys, pairing material and unread messages. S140 writes the inactive bank, checks readback and commits last. A torn save bearing the full journal magic can be reused. Foreign bytes, partial magic or read errors disable writes to both banks for that boot. A readable valid bank can still be used. Failed decoding or a different identity starts a clean in-memory companion. This does not relax repeater provisioning requirements. Do not erase unknown pages.
+
+Pairing, channel, contact membership, names, flags and preference changes are polled every 30 seconds. Routes, positions, timestamps, message and cursor changes alone wait six hours after boot or the last save, then are checked every 30 minutes until dirty. Any save includes both classes. Four initial write credits replenish at one every three hours, up to four. Failed attempts consume credit. This limits continuous churn to eight attempts per day after the burst, or four total per day for message-only churn. With successful alternating saves that means four or two erases per bank per day respectively. Reboots refill credits and failed writes can repeatedly target one bank. These are scheduling bounds, not measured lifetime. A power cut may lose changes, restore removed contacts or replay already-read messages. A receipt confirms RAM acceptance. Firmware installation can overwrite the journal. The clock, cached adverts, pending requests, receipts and live sessions are volatile. Validate flash wear, stack space, watchdog timing and recovery on a sacrificial bench device before enabling storage outdoors.
 
 Radio changes wait for the radio loop and are temporary even with storage enabled. A failed retune attempts rollback. Failure of rollback requests reboot. Unlocked admin commands can change selected live repeater settings until reboot. The range check is a hardware guard, not regulatory validation.
 

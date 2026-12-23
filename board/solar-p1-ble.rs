@@ -176,11 +176,11 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let app = mcrs_repeater::app::companion::Companion::new(context).await;
     #[cfg(feature = "ble-store")]
     if !ble::flash::init(sd, context, app, _spawner) {
-        // Invalid or unrecognized journal. Never format it on startup.
-        loop {
-            watchdog.pet();
-            embassy_time::Timer::after_secs(1).await;
-        }
+        // A failed restore may have partially populated the unpublished object.
+        defmt::warn!("Phone journal restore failed. Running without persistence.");
+        context.phone.replace(Some(
+            mcrs_repeater::app::companion::Companion::new(context).await,
+        ));
     }
     #[cfg(not(feature = "ble-store"))]
     context.phone.replace(Some(app));

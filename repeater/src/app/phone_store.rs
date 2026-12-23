@@ -138,3 +138,118 @@ impl Companion {
         s.is_empty().then_some(bond)
     }
 }
+
+/// Never erase unknown bytes, even if the other bank is valid.
+#[derive(Default, Debug)]
+pub struct Banks {
+    pub newest: Option<(u32, usize)>,
+    pub blocked: bool,
+}
+impl Banks {
+    pub fn inspect(&mut self, index: usize, bytes: &[u8]) {
+        if bytes.len() != SIZE || index > 1 {
+            self.blocked = true;
+            return;
+        }
+        if let Some((n, _)) = valid(bytes) {
+            if self.newest.is_none_or(|(old, _)| n > old) {
+                self.newest = Some((n, index))
+            }
+        } else if !bytes.iter().all(|&v| v == 255) && !bytes.starts_with(MAGIC) {
+            self.blocked = true;
+        }
+    }
+}
+
+/// Four immediate checkpoints, then one credit every three hours.
+/// Charge attempts, including failed erases. Uptime based; resets replenish the burst.
+pub struct Pace {
+    credits: u8,
+    refilled: u64,
+    last: u64,
+}
+impl Pace {
+    pub const fn new() -> Self {
+        Self {
+            credits: 4,
+            refilled: 0,
+            last: 0,
+        }
+    }
+    pub fn attempt(&mut self, seconds: u64, important: bool) -> bool {
+        let earned = seconds.saturating_sub(self.refilled) / 10800;
+        self.refilled += earned * 10800;
+        self.credits = (self.credits + earned.min(4) as u8).min(4);
+        if self.credits == 0 || (!important && seconds.saturating_sub(self.last) < 21600) {
+            return false;
+        }
+        self.credits -= 1;
+        true
+    }
+    pub fn committed(&mut self, seconds: u64) {
+        self.last = seconds
+    }
+}
+impl Companion {
+    /// Deliberately exclude routes, last-seen, location fixes, room cursors and inbox.
+    pub fn important(&self, bond: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(self.id.public_key());
+        h.update([bond.len() as u8]);
+        h.update(bond);
+        h.update([self.name.len() as u8]);
+        h.update(self.name.as_bytes());
+        h.update([self.path_mode, self.info[47], self.auto[0], self.auto[1]]);
+        for c in &self.channels {
+            h.update([c.name.len() as u8]);
+            h.update(c.name.as_bytes());
+            h.update(&c.key[..16]);
+        }
+        for c in &self.contacts {
+            h.update(&c.record[1..35]);
+            h.update(&c.record[100..132]);
+        }
+        h.finalize().into()
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn first_write_and_foreign_data() {
+        let mut image = vec![255; SIZE];
+        let mut banks = Banks::default();
+        banks.inspect(0, &image);
+        image[..8].copy_from_slice(MAGIC);
+        image[80] = 0;
+        banks.inspect(1, &image);
+        assert!(!banks.blocked && banks.newest.is_none());
+        image[7] = 255;
+        banks.inspect(0, &image);
+        assert!(banks.blocked);
+        let mut other = Banks::default();
+        other.inspect(0, &[0; SIZE]);
+        assert!(other.blocked);
+    }
+    #[test]
+    fn pacing_budget() {
+        for (important, expected) in [(true, 11), (false, 3)] {
+            let mut p = Pace::new();
+            let mut count = 0;
+            for t in (30..86400).step_by(30) {
+                if p.attempt(t, important) {
+                    count += 1;
+                    p.committed(t)
+                }
+            }
+            assert_eq!(count, expected);
+            assert!(p.attempt(86400, important));
+        }
+        let mut p = Pace::new();
+        for _ in 0..4 {
+            assert!(p.attempt(30, true))
+        }
+        assert!(!p.attempt(60, true));
+    }
+}
