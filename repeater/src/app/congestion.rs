@@ -6,6 +6,8 @@ pub(crate) enum Mode {
     #[default]
     Off,
     Guard,
+    Patient,
+    Neighbor,
     Stock,
     Wide,
     Surge,
@@ -23,6 +25,8 @@ impl Mode {
     }
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
+            "patient" => Some(Self::Patient),
+            "neighbor" => Some(Self::Neighbor),
             "off" => Some(Self::Off),
             "wide" => Some(Self::Wide),
             "surge" => Some(Self::Surge),
@@ -37,6 +41,8 @@ impl Mode {
     }
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Patient => "patient",
+            Self::Neighbor => "neighbor",
             Self::Off => "off",
             Self::Wide => "wide",
             Self::Surge => "surge",
@@ -52,6 +58,7 @@ impl Mode {
 
 #[derive(Default)]
 pub(crate) struct Control {
+    pub(super) demand: core::cell::RefCell<Demand>,
     pub roof: super::roof::Roof,
     pub mode: Cell<Mode>,
     pub widened: Cell<u32>,
@@ -156,7 +163,7 @@ impl History {
 }
 impl Control {
     pub(super) fn learn(&self, packet: &Packet, sig: [u8; 8], now: u64) {
-        if !matches!(self.mode.get(), Mode::Learn | Mode::Backup) {
+        if !matches!(self.mode.get(), Mode::Learn | Mode::Backup | Mode::Neighbor) {
             return;
         }
         let Some(path) = packet.normal_path() else {
@@ -288,7 +295,7 @@ pub(super) enum Class {
 }
 impl Class {
     pub fn for_packet(packet: &Packet, mode: Mode) -> Self {
-        if mode == Mode::Off || !packet.route_type.is_flood() {
+        if matches!(mode, Mode::Off | Mode::Patient) || !packet.route_type.is_flood() {
             return Self::Normal;
         }
         if !matches!(
@@ -304,7 +311,10 @@ impl Class {
                     .map_or(1, |p| p.hop_count().max(1) as u8),
             );
         }
-        if (mode == Mode::Redundant
+        if (mode == Mode::Neighbor
+            && packet.payload.kind() == PayloadKind::GroupText
+            && packet.normal_path().is_some_and(|p| p.hop_count() > 1)
+            || mode == Mode::Redundant
             || (mode == Mode::Backup && packet.payload.kind() != PayloadKind::Advert))
             && let Some(path) = packet.normal_path()
         {
@@ -436,4 +446,55 @@ fn backup_needs_two_recent_peers() {
         assert_eq!(c.covered(t + 60), i == 5);
     }
     assert!(!c.covered(62050));
+}
+
+/// Six 10-second bins. Include cancellations so shedding does not immediately
+/// turn off the congestion signal. Uses the local monotonic clock.
+#[derive(Default)]
+pub(super) struct Demand {
+    epoch: u64,
+    bucket: [u32; 6],
+    busy: bool,
+}
+impl Demand {
+    pub(super) fn sample(&mut self, now: u64, ms: u32) -> bool {
+        let epoch = now / 10000;
+        for age in 0..epoch.saturating_sub(self.epoch).min(6) {
+            self.bucket[((epoch - age) % 6) as usize] = 0;
+        }
+        self.epoch = epoch;
+        let b = &mut self.bucket[(epoch % 6) as usize];
+        *b = b.saturating_add(ms).min(60000);
+        let sum = self.bucket.iter().sum::<u32>();
+        self.busy = sum >= if self.busy { 3000 } else { 4800 };
+        self.busy
+    }
+}
+impl Control {
+    pub(super) fn patient(&self) -> bool {
+        matches!(self.mode.get(), Mode::Patient | Mode::Neighbor)
+    }
+    pub(super) fn shed(&self, now: u64) -> bool {
+        self.mode.get() == Mode::Neighbor
+            && self.demand.borrow_mut().sample(now, 0)
+            && self.covered(now)
+    }
+}
+#[test]
+fn learned_standby_expires_and_requires_recent_demand() {
+    let c = Control::default();
+    c.mode.set(Mode::Neighbor);
+    c.demand.borrow_mut().sample(0, 4800);
+    assert!(!c.shed(1));
+    for j in 1..=6u8 {
+        let mut h = c.history.borrow_mut();
+        h.record([j; 8], 500 * j as u64, 2, 1, 0);
+        h.record([j; 8], 500 * j as u64 + 100, 3, 1, 1 + (j % 2) as u32);
+    }
+    assert!(c.shed(5000));
+    assert!(c.demand.borrow_mut().sample(11000, 3200));
+    assert!(c.shed(60000));
+    assert!(!c.shed(70000));
+    c.demand.borrow_mut().sample(70000, 6000);
+    assert!(!c.shed(70000));
 }

@@ -1448,6 +1448,26 @@ mod tests {
         (ctx, app)
     }
     #[test]
+    fn roof_receives_39_complete_texts_before_phone_reconnects() {
+        let (ctx, mut app) = pair(1);
+        for i in 1..=39u8 {
+            let bytes = outgoing(&PUBLIC, "H01", &[i, 0, 0, 1], &[b'x'; 114]).unwrap();
+            let packet = Packet::decode(&bytes).unwrap();
+            app.receive(&ctx, &packet, 8);
+            app.receive(&ctx, &packet, 8);
+        }
+        assert_eq!(app.inbox.len(), 39);
+        for i in 1..=39u8 {
+            assert!(app.command(&ctx, &[10], 244, |v| {
+                assert_eq!(v[7], i);
+                assert_eq!(&v[11..16], b"H01: ");
+                assert_eq!(&v[16..], &[b'x'; 114]);
+                true
+            }));
+        }
+        assert!(!app.waiting());
+    }
+    #[test]
     fn save_priority_and_recovery() {
         let (_, mut a) = pair(1);
         let (_, b) = pair(2);

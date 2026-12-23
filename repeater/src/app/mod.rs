@@ -1478,7 +1478,14 @@ where
             }
             return Some(until_ms);
         }
-        Ok(ChannelStatus::Busy) if queued.cad_attempts + 1 < CAD_MAX_ATTEMPTS => {
+        Ok(ChannelStatus::Busy)
+            if queued.cad_attempts + 1
+                < if context.control.patient() {
+                    64
+                } else {
+                    CAD_MAX_ATTEMPTS
+                } =>
+        {
             context.control.observe(context.platform.now_millis(), 100);
             if stock {
                 // A busy channel blocks all sends, including packets arriving during backoff.
@@ -1492,12 +1499,20 @@ where
                 // CAD leaves the SX1262 in standby. Use the normal RX restart path.
                 return None;
             }
-            let delay_ms = cad_busy_backoff_ms(
-                radio_config.packet_airtime_ms(queued.packet.len()),
-                radio_config.symbol_time_ms(),
-                queued.cad_attempts,
-                context.platform.random_u32(),
-            );
+            let delay_ms = if context.control.patient() {
+                patient_backoff(
+                    radio_config.packet_airtime_ms(queued.packet.len()),
+                    radio_config.symbol_time_ms(),
+                    context.platform.random_u32(),
+                )
+            } else {
+                cad_busy_backoff_ms(
+                    radio_config.packet_airtime_ms(queued.packet.len()),
+                    radio_config.symbol_time_ms(),
+                    queued.cad_attempts,
+                    context.platform.random_u32(),
+                )
+            };
             queued.cad_attempts += 1;
             context.outbound.defer_current(
                 queued,
@@ -1571,6 +1586,13 @@ where
 
     let airtime_ms = radio_config.packet_airtime_ms(queued.packet.len());
     context.record_tx_airtime(airtime_ms);
+    if context.control.mode.get() == congestion::Mode::Neighbor {
+        context
+            .control
+            .demand
+            .borrow_mut()
+            .sample(context.platform.now_millis(), airtime_ms);
+    }
     context
         .control
         .observe(context.platform.now_millis(), airtime_ms);
@@ -1826,7 +1848,19 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
                 let airtime = config.radio().packet_airtime_ms(encoded_len);
                 let legacy =
                     flood_forwarding_delay_ms(signature, node_hash, airtime, config.tier());
-                let delay = if config.congestion() == congestion::Mode::Backup
+                let delay = if config.congestion() == congestion::Mode::Neighbor {
+                    if matches!(class, Class::Secondary { .. }) {
+                        let now = context.platform.now_millis();
+                        context.control.learn(&packet, signature, now);
+                        if context.control.shed(now) {
+                            legacy.saturating_add(airtime.saturating_mul(2))
+                        } else {
+                            legacy
+                        }
+                    } else {
+                        legacy
+                    }
+                } else if config.congestion() == congestion::Mode::Backup
                     && matches!(class, Class::Secondary { .. })
                 {
                     let now = context.platform.now_millis();
@@ -1900,10 +1934,27 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         Ok(true) => {}
         Ok(false) => {
             if matches!(class, Class::Secondary { .. })
-                && (context.control.mode.get() != congestion::Mode::Backup
-                    || context.control.covered(context.platform.now_millis()))
+                && match context.control.mode.get() {
+                    congestion::Mode::Neighbor => {
+                        context.control.shed(context.platform.now_millis())
+                    }
+                    congestion::Mode::Backup => {
+                        context.control.covered(context.platform.now_millis())
+                    }
+                    _ => true,
+                }
                 && context.outbound.suppress(signature, &packet)
             {
+                if context.control.mode.get() == congestion::Mode::Neighbor {
+                    let cost = context
+                        .with_config(|c| c.radio().packet_airtime_ms(encoded_len))
+                        .await;
+                    context
+                        .control
+                        .demand
+                        .borrow_mut()
+                        .sample(context.platform.now_millis(), cost);
+                }
                 context.release_forward(signature, true);
                 context
                     .control
@@ -2569,4 +2620,18 @@ mod tests {
         assert!(channel.try_send(queued(50)).is_ok());
         assert_eq!(channel.next().map(|next| next.eligible_at_ms), Some(50));
     }
+}
+
+// Terp-style busy retry, bounded by the existing packet lifetime and duty budget.
+fn patient_backoff(air: u32, symbol: u32, random: u32) -> u32 {
+    let floor = CAD_BUSY_BACKOFF_BASE_MS.max(symbol.saturating_mul(CAD_BUSY_BACKOFF_SYMBOLS));
+    let span = floor.max(air / 2);
+    floor
+        .max(air / 4)
+        .saturating_add(((u64::from(span) + 1) * u64::from(random) >> 32) as u32)
+}
+#[test]
+fn patient_range() {
+    assert_eq!(patient_backoff(800, 2, 0), 200);
+    assert_eq!(patient_backoff(800, 2, u32::MAX), 600);
 }

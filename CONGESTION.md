@@ -100,3 +100,18 @@ queued. Inspect `get congestion.timing` for delay counters. Restore with
 The nRF52840 build now uses a 24-entry TX queue and 72 KiB heap in all modes.
 See [coverage experiments and companion usage](COVERAGE.md) for tradeoffs
 and a way to measure whether neighboring relays cover different homes.
+
+## Optional busy-channel and overlap experiments
+
+Use `set congestion patient` for up to 64 busy checks with randomized delays
+around a quarter to three quarters of packet airtime, subject to the minimum
+backoff. Existing packet expiry and airtime limits still apply. This changes
+retry scheduling. It does not shorten an individual SX1262 scan.
+
+`set congestion neighbor` also learns local forwarding overlap. Under load it
+can delay eligible multi-hop group text and cancel queued copies after two
+distinct witnesses. Demand includes transmitted and canceled airtime in six
+10-second bins. Enter at 4.8 seconds and exit below 3 seconds. Witnesses
+are path hints, never proof of delivery. A close neighbor can have a different
+view of a remote house. Keep this mode experimental. Either mode replaces
+the previous congestion mode. Restore with `set congestion off`.

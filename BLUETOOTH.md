@@ -111,3 +111,7 @@ python3 -B -m unittest discover -s tools -p test_ble_admin.py
 ```
 
 For the journal test use a disposable test configuration with a known recovery path. Verify interrupted writes, a foreign bank beside a good bank, battery-only reboot, restored bonds and pairing after fallback. Compare flash readbacks before and after. A successful link does not establish available runtime heap, stack margin or flash endurance.
+
+See [Courier and local range checks](COURIER.md) for optional host-side
+signed mail and a separate local Bluetooth measurement tool. Ordinary
+MeshCore apps do not implement Courier.

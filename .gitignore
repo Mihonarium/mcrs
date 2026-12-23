@@ -7,3 +7,6 @@
 /fuzz/corpus
 /fuzz/target
 **/.direnv
+**/__pycache__/
+signing.key
+mail.db*

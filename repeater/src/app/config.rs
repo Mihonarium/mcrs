@@ -3058,6 +3058,8 @@ mod tests {
             Mode::Adaptive,
             Mode::Redundant,
             Mode::Backup,
+            Mode::Patient,
+            Mode::Neighbor,
             Mode::Off,
         ] {
             app.set_congestion(mode);
