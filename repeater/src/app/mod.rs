@@ -5,6 +5,8 @@ pub mod cli;
 pub mod companion;
 pub mod config;
 pub(crate) mod congestion;
+#[cfg(feature = "phone-admin")]
+pub mod phone_admin;
 pub(crate) mod roof;
 use congestion::{Class, Control};
 mod crypto;
@@ -1326,7 +1328,15 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                     event.received_at_ms,
                 )
                 .await;
-            if let Some(response) = cli::handle_remote_packet(&protocol_packet, context).await {
+            // A companion CLI response must never be interpreted as a second
+            // instruction to the local repeater when both peers are logged in.
+            #[cfg(feature = "companion")]
+            let chat = consumed && matches!(protocol_packet.payload, Payload::TextMessage(_));
+            #[cfg(not(feature = "companion"))]
+            let chat = false;
+            if !chat
+                && let Some(response) = cli::handle_remote_packet(&protocol_packet, context).await
+            {
                 debug!("Remote response: queueing {} bytes", response.len());
 
                 let action = context.remote_reply_action.take();

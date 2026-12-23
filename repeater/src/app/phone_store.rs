@@ -59,8 +59,9 @@ impl Companion {
             out.extend(c.record);
             out.extend(c.since.to_le_bytes())
         }
-        out.push(self.inbox.len() as u8);
-        for msg in &self.inbox {
+        let stored = self.inbox.iter().filter(|m| !cli_reply(m));
+        out.push(stored.clone().count() as u8);
+        for msg in stored {
             append(&mut out, msg)
         }
         let n = out.len() - HEADER;
@@ -130,7 +131,9 @@ impl Companion {
                     && m.len() == 9 + usize::from(m[8]) => {}
                 _ => return None,
             }
-            self.inbox.push_back(m.to_vec())
+            if !cli_reply(m) {
+                self.inbox.push_back(m.to_vec())
+            }
         }
         s.is_empty().then_some(bond)
     }

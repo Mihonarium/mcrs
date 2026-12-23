@@ -92,6 +92,9 @@ const INVALID: u8 = 6;
 fn field(bytes: &[u8]) -> Option<&str> {
     core::str::from_utf8(bytes.split(|v| *v == 0).next()?).ok()
 }
+fn cli_reply(m: &[u8]) -> bool {
+    m.first() == Some(&16) && m.get(11) == Some(&1)
+}
 fn stamp(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap())
 }
@@ -150,8 +153,10 @@ pub struct Companion {
     radio: super::config::RadioConfig,
     auto: [u8; 2],
     last_advert: Option<u64>,
-    request: Option<requests::Request>,
-    session: Option<requests::Session>,
+    managed: Vec<Key>,
+    pending: Vec<requests::Request>,
+    traces: Vec<requests::Trace>,
+    sessions: Vec<requests::Session>,
     serial: u32,
     id: Identity,
     name: String,
@@ -228,8 +233,10 @@ impl Companion {
             radio: r,
             auto: [0, 0],
             last_advert: None,
-            request: None,
-            session: None,
+            managed: Vec::new(),
+            pending: Vec::new(),
+            traces: Vec::new(),
+            sessions: Vec::new(),
             serial: 0,
             id,
             name,
@@ -258,7 +265,7 @@ impl Companion {
         }
         let mut next = self.radio;
         match cmd {
-            [11, ..] if cmd.len() == 11 => {
+            [11, ..] if cmd.len() == 11 || (cmd.len() == 12 && cmd[11] == 0) => {
                 next.receive_frequency_hz = stamp(&cmd[1..5]).checked_mul(1000).ok_or(INVALID)?;
                 next.bandwidth = Bandwidth::from_hz(stamp(&cmd[5..9])).ok_or(INVALID)?;
                 next.spreading_factor = SpreadingFactor::from_factor(cmd[9]).ok_or(INVALID)?;
@@ -291,7 +298,18 @@ impl Companion {
         self.info[56] = next.spreading_factor.factor();
         self.info[57] = next.coding_rate.denominator()
     }
+    #[cfg(feature = "phone-admin")]
+    pub fn path_mode(&self) -> u8 {
+        self.path_mode
+    }
+    pub fn clear_privileged_replies(&mut self) {
+        self.pending.retain(|p| !matches!(p.kind, 2 | 26 | 50 | 57));
+        self.pushes
+            .retain(|msg| !matches!(msg.first(), Some(0x85 | 0x86 | 0x8c)));
+        self.inbox.retain(|m| !cli_reply(m));
+    }
     pub fn reconnect(&mut self) {
+        self.clear_privileged_replies();
         #[cfg(feature = "phone-radio")]
         {
             self.result = None;
@@ -504,6 +522,12 @@ impl Companion {
         snr: i16,
         consumed: &mut bool,
     ) {
+        if let (RouteType::Direct, RoutePath::Trace(path), Payload::Trace(payload)) =
+            (p.route_type, &p.path, &p.payload)
+        {
+            *consumed = self.trace_result(payload, path, snr, ctx.platform.now_millis());
+            return;
+        }
         let Some(path) = p.normal_path() else { return };
         let flood = p.route_type == RouteType::Flood;
         if !flood && (p.route_type != RouteType::Direct || path.hop_count() != 0) {
@@ -614,8 +638,8 @@ impl Companion {
                 return;
             }
             Payload::Ack(a) => {
-                self.keepalive_ack(&a.ack_hash, now);
-                *consumed = self.confirm(&a.ack_hash, None, now);
+                *consumed =
+                    self.keepalive_ack(&a.ack_hash, now) || self.confirm(&a.ack_hash, None, now);
                 return;
             }
             Payload::TextMessage(d) | Payload::Path(d) | Payload::Response(d) => d,
@@ -661,6 +685,18 @@ impl Companion {
         let kind = body[4] >> 2;
         if kind > 2 {
             return;
+        }
+        // Type 1 is also used for commands sent TO the local repeater.
+        // Only accept a reply while a command to this peer is outstanding.
+        if kind == 1 {
+            let Some(index) = self
+                .pending
+                .iter()
+                .position(|r| r.kind == 2 && r.peer == peer && r.expires > now)
+            else {
+                return;
+            };
+            self.pending.swap_remove(index);
         }
         let offset = if kind == 2 { 9 } else { 5 };
         let Some(text) = field(&body[offset..]) else {
@@ -856,6 +892,7 @@ impl Companion {
                     .key();
                 return self.request(ctx, 2, &key, cmd);
             }
+            [36, data @ ..] => return self.trace(ctx, data, limit),
             [26, ..] if cmd.len() >= 33 => return self.request(ctx, 26, &cmd[1..33], &cmd[33..]),
             [50 | 57, ..] if cmd.len() >= 34 => {
                 return self.request(ctx, cmd[0], &cmd[1..33], &cmd[33..]);
@@ -870,12 +907,7 @@ impl Companion {
                 vec![0]
             }
             [29, key @ ..] if key.len() == 32 => {
-                if self.session.as_ref().is_some_and(|s| s.peer == key) {
-                    self.session = None
-                }
-                if self.request.as_ref().is_some_and(|r| r.peer == key) {
-                    self.request = None
-                }
+                self.logout(key);
                 vec![0]
             }
             [3, 0, index, rest @ ..] if rest.len() > 4 => {
@@ -944,12 +976,7 @@ impl Companion {
                     }
                     _ => {
                         self.contacts.remove(i);
-                        if self.session.as_ref().is_some_and(|s| s.peer == key) {
-                            self.session = None
-                        }
-                        if self.request.as_ref().is_some_and(|r| r.peer == key) {
-                            self.request = None
-                        }
+                        self.logout(key);
                         self.pushes.clear();
                         self.expected.retain(|e| e.peer != key);
                         self.inbox.retain(|m| m[0] != 16 || m[4..10] != key[..6]);
@@ -1082,8 +1109,54 @@ impl Companion {
         ctx: &AppContext<P, S>,
         cmd: &[u8],
         limit: usize,
+        notify: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        self.checked_command(ctx, cmd, limit, false, notify)
+    }
+    #[cfg(feature = "phone-admin")]
+    pub fn admin_command<P: Platform, S: Storage>(
+        &mut self,
+        ctx: &AppContext<P, S>,
+        cmd: &[u8],
+        limit: usize,
+        admin: &super::phone_admin::Admin,
+        notify: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        self.checked_command(
+            ctx,
+            cmd,
+            limit,
+            admin.allowed(ctx.platform.now_millis()),
+            notify,
+        )
+    }
+    fn checked_command<P: Platform, S: Storage>(
+        &mut self,
+        ctx: &AppContext<P, S>,
+        cmd: &[u8],
+        limit: usize,
+        unlocked: bool,
         mut notify: impl FnMut(&[u8]) -> bool,
     ) -> bool {
+        if !unlocked && cmd == [10] {
+            self.inbox.retain(|m| !cli_reply(m));
+        }
+        // Stock repeaters may treat ordinary text as legacy command input.
+        // Remember login destinations for the entire boot, even after logout.
+        let restricted = match cmd {
+            [11 | 12 | 26 | 50 | 57 | 66, ..] | [2, 1 | 3, ..] => true,
+            [2, 0, ..] if cmd.len() >= 13 => {
+                self.managed.iter().any(|k| k[..6] == cmd[7..13])
+                    || self
+                        .contacts
+                        .iter()
+                        .any(|c| c.key()[..6] == cmd[7..13] && c.record[33] == 2)
+            }
+            _ => false,
+        };
+        if restricted && !unlocked {
+            return notify(&[1, 4]);
+        }
         #[cfg(feature = "phone-radio")]
         if matches!(cmd.first(), Some(11 | 12)) {
             return match self.change(ctx, cmd) {
@@ -1233,7 +1306,11 @@ mod tests {
         cmd.extend([8, 5]);
         assert!(a.change(&ctx, &cmd).is_err());
         cmd[1..5].copy_from_slice(&915000u32.to_le_bytes());
-        assert!(a.command(&ctx, &cmd, 244, |_| panic!()));
+        assert!(a.command(&ctx, &cmd, 244, |r| {
+            assert_eq!(r, [1, 4]);
+            true
+        }));
+        assert!(a.checked_command(&ctx, &cmd, 244, true, |_| panic!()));
         assert!(a.pump(244, |_| panic!()));
         assert!(a.change(&ctx, &cmd).is_err());
         let requested = a.retune.take().unwrap();
@@ -1401,6 +1478,179 @@ mod tests {
         assert_eq!(a.contacts.len(), 1);
         assert_eq!(a.pushes[0][0], 0x8a);
     }
+    #[test]
+    fn locked_companion_refuses_management_including_legacy_text() {
+        let (ctx, mut app) = pair(1);
+        let (_, peer) = pair(2);
+        add(&mut app, &peer);
+        let mut login = vec![26];
+        login.extend(peer.id.public_key());
+        for c in [
+            &login[..],
+            &[11, 1],
+            &[12, 0],
+            &[2, 1],
+            &[2, 3],
+            &[50],
+            &[57],
+            b"\x42status",
+        ] {
+            assert!(app.command(&ctx, c, 244, |r| {
+                assert_eq!(r, [1, 4]);
+                true
+            }));
+        }
+        assert_eq!(ctx.status().outbound_queue_len, 0);
+        assert!(app.checked_command(&ctx, &login, 244, true, |r| r[0] == 6));
+        take(&ctx);
+        app.logout(peer.id.public_key());
+        app.reconnect();
+        let mut text = vec![2, 0, 0, 0, 0, 0, 0];
+        text.extend(&peer.id.public_key()[..6]);
+        text.extend(b"test");
+        assert!(app.command(&ctx, &text, 244, |r| {
+            assert_eq!(r, [1, 4]);
+            true
+        }));
+        assert_eq!(ctx.status().outbound_queue_len, 0);
+    }
+
+    #[test]
+    fn command_replies_are_transient_and_unsolicited_commands_stay_out_of_chat() {
+        let (ctx, mut app) = pair(1);
+        let (_, mut peer) = pair(2);
+        add(&mut app, &peer);
+        add(&mut peer, &app);
+        let body = b"\x01\x00\x00\x00\x04get name";
+        let payload = encrypted(&peer.contacts[0], peer.id.public_key()[0], body).unwrap();
+        let pkt = Packet::decode(&wire(Payload::TextMessage(payload), None, 0).unwrap()).unwrap();
+        assert!(!app.receive(&ctx, &pkt, 1));
+        assert!(!app.waiting());
+        let mut cmd = vec![2, 1, 0, 0, 0, 0, 0];
+        cmd.extend(&peer.id.public_key()[..6]);
+        cmd.extend(b"test");
+        app.dispatch(&ctx, &cmd, 244).unwrap();
+        assert!(app.receive(&ctx, &pkt, 1));
+        assert!(app.waiting());
+        let image = app.snapshot(1, &[]).unwrap();
+        let (_, mut fresh) = pair(1);
+        fresh.restore(&image).unwrap();
+        assert!(!fresh.waiting());
+        app.reconnect();
+        assert!(!app.waiting());
+    }
+    #[test]
+    fn trace_reports_only_matching_completed_route() {
+        let (ctx, mut app) = pair(1);
+        let command = [36, 1, 2, 3, 4, 5, 6, 7, 8, 1, 42, 43, 44, 45];
+        assert!(app.dispatch(&ctx, &command[..13], 244).is_err());
+        assert!(app.dispatch(&ctx, &command, 18).is_err());
+        assert_eq!(
+            &app.dispatch(&ctx, &command, 244).unwrap()[..6],
+            &[6, 0, 1, 2, 3, 4]
+        );
+        assert!(app.dispatch(&ctx, &command, 244).is_err());
+        let mut pkt = take(&ctx);
+        assert!(pkt.trace_next_hop_matches(&[42, 43]).unwrap());
+        pkt.append_trace_snr(-4).unwrap();
+        assert!(!app.receive(&ctx, &pkt, 8));
+        pkt.append_trace_snr(12).unwrap();
+        let mut other = pkt.clone();
+        if let Payload::Trace(x) = &mut other.payload {
+            x.auth_code += 1
+        }
+        assert!(!app.receive(&ctx, &other, 8));
+        assert!(app.receive(&ctx, &pkt, 8));
+        assert_eq!(
+            app.pushes.pop_front().unwrap(),
+            [
+                0x89, 0, 4, 1, 1, 2, 3, 4, 5, 6, 7, 8, 42, 43, 44, 45, 252, 12, 8
+            ]
+        );
+        assert!(!app.receive(&ctx, &pkt, 8));
+    }
+
+    fn answer(ctx: &Ctx, p: &Packet) -> Packet {
+        Packet::decode(&ready(super::super::cli::handle_remote_packet(p, ctx)).unwrap()).unwrap()
+    }
+    #[test]
+    fn concurrent_repeater_sessions_and_telemetry() {
+        let (ctx, mut phone) = pair(1);
+        let (ca, a) = pair(2);
+        let (cb, b) = pair(3);
+        let cmd = |op: u8, peer: &Companion| {
+            let mut c = if op == 39 {
+                vec![39, 0, 0, 0]
+            } else {
+                vec![op]
+            };
+            c.extend(peer.id.public_key());
+            c
+        };
+        let mut transmitted = Vec::new();
+        for peer in [&a, &b] {
+            add(&mut phone, peer);
+            phone.dispatch(&ctx, &cmd(26, peer), 244).unwrap();
+            transmitted.push(take(&ctx));
+            assert_eq!(phone.dispatch(&ctx, &cmd(26, peer), 244), Err(4));
+        }
+        let first = answer(&ca, &transmitted[0]);
+        let second = answer(&cb, &transmitted[1]);
+        assert!(phone.receive(&ctx, &second, 4));
+        assert!(phone.receive(&ctx, &first, 4));
+        assert_eq!(phone.sessions.len(), 2);
+        for peer in [&a, &b] {
+            assert_eq!(phone.dispatch(&ctx, &cmd(28, peer), 244).unwrap(), [0]);
+        }
+        phone.pushes.clear();
+        phone.dispatch(&ctx, &cmd(27, &a), 244).unwrap();
+        let first = answer(&ca, &take(&ctx));
+        phone.dispatch(&ctx, &cmd(39, &b), 244).unwrap();
+        let second = answer(&cb, &take(&ctx));
+        assert!(phone.receive(&ctx, &second, 4));
+        assert!(phone.receive(&ctx, &first, 4));
+        for (op, peer) in [(0x8b, &b), (0x87, &a)] {
+            let msg = phone.pushes.pop_front().unwrap();
+            assert_eq!(msg[0], op);
+            assert_eq!(&msg[2..8], &peer.id.public_key()[..6]);
+        }
+        phone.dispatch(&ctx, &cmd(29, &a), 244).unwrap();
+        assert!(phone.dispatch(&ctx, &cmd(28, &a), 244).is_err());
+        assert!(phone.dispatch(&ctx, &cmd(28, &b), 244).is_ok());
+    }
+    #[test]
+    fn remote_cli_guest_and_admin_both_command_types() {
+        for (admin, kind) in [(false, 1), (true, 1), (false, 3), (true, 3)] {
+            let (ctx, mut phone) = pair(1);
+            let mut cfg = AppConfig::generated_defaults([2; 32]);
+            cfg.set_remote_cli_password("fixture");
+            let peer_ctx = AppContext::new(TestPlatform, cfg, crate::platform::NoStorage);
+            let peer = ready(Companion::new(&peer_ctx));
+            add(&mut phone, &peer);
+            let mut login = vec![26];
+            login.extend(peer.id.public_key());
+            if admin {
+                login.extend(b"fixture")
+            }
+            phone.dispatch(&ctx, &login, 244).unwrap();
+            assert!(phone.receive(&ctx, &answer(&peer_ctx, &take(&ctx)), 4));
+            let mut cmd = vec![2, kind, 0, 0, 0, 0, 0];
+            cmd.extend(&peer.id.public_key()[..6]);
+            cmd.extend(b"aa|board");
+            phone.dispatch(&ctx, &cmd, 244).unwrap();
+            let packet = take(&ctx);
+            let reply = answer(&peer_ctx, &packet);
+            assert!(ready(super::super::cli::handle_remote_packet(&packet, &peer_ctx)).is_none());
+            assert!(phone.receive(&ctx, &reply, 4));
+            let text = &phone.inbox.front().unwrap()[16..];
+            if admin {
+                assert_eq!(text, b"aa|test")
+            } else {
+                assert!(text.starts_with(b"aa|CLI: denied"))
+            }
+        }
+    }
+
     #[test]
     fn login_then_status_against_real_repeater_handler() {
         let (ca, mut a) = pair(1);

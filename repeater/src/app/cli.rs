@@ -436,7 +436,12 @@ async fn handle_authenticated_text_message<P: Platform, S: Storage>(
     let responder_public_key = context.public_key().await;
     let plaintext = TextMessagePlaintext::decode(decrypted.unpadded()).ok()?;
 
-    if plaintext.text_type != TextType::CliData {
+    // Stock companions also send explicit CLI commands (type 3). Both forms
+    // require the same authenticated session, timestamp and permission checks.
+    if !matches!(
+        plaintext.text_type,
+        TextType::CliData | TextType::Reserved(3)
+    ) {
         return None;
     }
     if !context

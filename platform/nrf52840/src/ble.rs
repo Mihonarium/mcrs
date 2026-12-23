@@ -145,6 +145,14 @@ pub async fn run<P: Platform, S: Storage>(
     server: &Server,
     ctx: &AppContext<P, S>,
 ) {
+    #[cfg(feature = "ble-admin")]
+    const VERIFIER: [u8; 32] = mcrs_repeater::app::phone_admin::verifier(env!(
+        "MCRS_BLE_ADMIN_SHA256",
+        "Set a unique admin verifier or disable ble-admin"
+    ));
+    // Keep the failed-attempt cooldown across connections, never the grant.
+    #[cfg(feature = "ble-admin")]
+    let mut admin = mcrs_repeater::app::phone_admin::Admin::default();
     let id = ctx.public_key().await;
     let name = alloc::format!("MeshCore-P1-{:02X}{:02X}", id[0], id[1]);
     let mut scan = alloc::vec![name.len() as u8 + 1, 9];
@@ -170,6 +178,9 @@ pub async fn run<P: Platform, S: Storage>(
         let overflow = Cell::new(false);
         let events = gatt_server::run(&c, server, |event| match event {
             ServerEvent::Uart(UartEvent::TxCccdWrite { notifications }) => {
+                if !notifications {
+                    overflow.set(true)
+                }
                 subscribed.set(notifications)
             }
             ServerEvent::Uart(UartEvent::RxWrite(data)) => {
@@ -191,6 +202,9 @@ pub async fn run<P: Platform, S: Storage>(
                     break;
                 }
                 if !authenticated(&c) || !subscribed.get() {
+                    #[cfg(feature = "ble-admin")]
+                    admin.lock();
+                    queue.borrow_mut().clear();
                     if start.elapsed().as_secs() >= 45 {
                         break;
                     }
@@ -203,27 +217,79 @@ pub async fn run<P: Platform, S: Storage>(
                         && Vec::from_slice(bytes)
                             .is_ok_and(|v| server.uart.tx_notify(&c, &v).is_ok())
                 };
-                let mut state = ctx.phone.borrow_mut();
-                let Some(app) = state.as_mut() else { break };
-                if started && app.pump(limit, notify) {
+                #[cfg(feature = "ble-admin")]
+                if !admin.allowed(ctx.platform.now_millis()) {
+                    if let Some(app) = ctx.phone.borrow_mut().as_mut() {
+                        app.clear_privileged_replies()
+                    }
+                }
+                if started
+                    && ctx
+                        .phone
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|app| app.pump(limit, notify))
+                {
                     continue;
                 }
-                if let Some(data) = queue.borrow_mut().pop_front() {
+                let next = queue.borrow_mut().pop_front();
+                if let Some(data) = next {
+                    #[cfg(feature = "ble-admin")]
+                    if let [66, text @ ..] = data.as_slice() {
+                        let answer = admin.execute(ctx, text, limit, &VERIFIER).await;
+                        if !notify(&answer) {
+                            break;
+                        }
+                        continue;
+                    }
+                    #[cfg(feature = "ble-admin")]
+                    if let [22, _, ..] = data.as_slice() {
+                        let repeat = ctx.with_config(|cfg| cfg.repeat_enabled()).await;
+                        let mut state = ctx.phone.borrow_mut();
+                        let Some(app) = state.as_mut() else { break };
+                        let app_mode = app.path_mode();
+                        if !app.command(ctx, &data, limit, |bytes| {
+                            if bytes.len() != 80 || limit < 82 {
+                                return notify(bytes);
+                            }
+                            let mut info = [0u8; 82];
+                            info[..80].copy_from_slice(bytes);
+                            info[1] = 14;
+                            info[80] = repeat as u8;
+                            info[81] = app_mode;
+                            notify(&info)
+                        }) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut state = ctx.phone.borrow_mut();
+                    let Some(app) = state.as_mut() else { break };
                     if data.first() == Some(&1) && data.len() >= 8 {
                         started = true
                     }
                     if data.first() == Some(&10) {
                         tickle = false
                     }
-                    if !app.command(ctx, &data, limit, notify) {
+                    #[cfg(feature = "ble-admin")]
+                    let ok = app.admin_command(ctx, &data, limit, &admin, notify);
+                    #[cfg(not(feature = "ble-admin"))]
+                    let ok = app.command(ctx, &data, limit, notify);
+                    if !ok {
                         break;
                     }
-                } else if started && !tickle && limit >= 80 && app.waiting() {
+                } else if started
+                    && !tickle
+                    && limit >= 80
+                    && ctx.phone.borrow().as_ref().is_some_and(|a| a.waiting())
+                {
                     tickle = notify(&[0x83])
                 }
             }
         };
         let _ = embassy_futures::select::select(events, process).await;
+        #[cfg(feature = "ble-admin")]
+        admin.lock();
         let _ = c.disconnect();
     }
 }

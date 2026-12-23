@@ -11,6 +11,16 @@
 use std::{env, fs::File, io::Write, path::PathBuf};
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_BLE_ADMIN").is_some() {
+        println!(
+            "cargo:warning=BLE local administration enabled. Use a unique high-entropy credential. Never share pairing or admin secrets."
+        );
+    }
+    if env::var_os("CARGO_FEATURE_BLE_RADIO").is_some()
+        && env::var_os("CARGO_FEATURE_BLE_ADMIN").is_none()
+    {
+        panic!("ble-radio also requires explicitly enabling ble-admin");
+    }
     // Put `memory.x` in our output directory and ensure it's
     // on the linker search path.
     let out = &PathBuf::from(env::var_os("OUT_DIR").unwrap());

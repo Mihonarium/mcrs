@@ -53,6 +53,7 @@ embedded-storage-async = { version="0.4", optional=true }
 [features]
 default = ["bare"]
 bare = ["cortex-m/critical-section-single-core"]
+ble-admin = ["ble","mcrs-repeater/phone-admin"]
 ble-radio = ["ble","mcrs-repeater/phone-radio","mcrs-sx1262/phone-radio"]
 ble-store = ["ble","dep:embedded-storage-async"]
 ble = ["dep:critical-section","dep:nrf-softdevice","dep:heapless","mcrs-repeater/companion"]
