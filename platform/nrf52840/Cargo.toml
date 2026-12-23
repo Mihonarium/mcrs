@@ -32,7 +32,6 @@ defmt-rtt = "1.0.0"
 
 cortex-m = { version = "0.7.6", features = [
     "inline-asm",
-    "critical-section-single-core",
 ] }
 cortex-m-rt = "0.7.0"
 panic-probe = { version = "1.0.0", features = ["print-defmt"] }
@@ -45,6 +44,14 @@ embassy-futures = "0.1.1"
 embedded-io-async = "0.7.0"
 littlefs-rust = { package = "littlefs2-rust", version = "0.1.0", default-features = false }
 
+nrf-softdevice = { git = "https://github.com/navmad/FerrixCore.git", rev = "6b3152f7700b2100fceb5f4cea8427c28747c100", optional=true, features=["s140","nrf52840","ble-peripheral","ble-gatt-server","ble-sec","critical-section-impl","evt-max-size-512"] }
+heapless = {version="0.8",optional=true}
+
+[features]
+default = ["bare"]
+bare = ["cortex-m/critical-section-single-core"]
+ble = ["dep:nrf-softdevice","dep:heapless","mcrs-repeater/companion"]
+
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -52,20 +59,29 @@ codegen-units = 1
 debug = 2
 
 [[bin]]
+required-features = ["bare"]
 name = "mcrs-rak4631"
 path = "../../board/rak4631.rs"
 
 [[bin]]
+required-features = ["bare"]
 name = "mcrs-xiao-nrf52840"
 path = "../../board/xiao-nrf52840.rs"
 
 [[bin]]
+required-features = ["bare"]
 name = "mcrs-solar-p1"
 path = "../../board/solar-p1.rs"
 
 [[bin]]
+required-features = ["bare"]
 name = "mcrs-heltec-t096"
 path = "../../board/heltec-t096.rs"
 
 [workspace]
 resolver = "3"
+
+[[bin]]
+name = "mcrs-solar-p1-ble"
+path = "../../board/solar-p1-ble.rs"
+required-features = ["ble"]

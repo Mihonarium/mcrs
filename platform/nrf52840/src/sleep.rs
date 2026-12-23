@@ -81,7 +81,7 @@ pub async fn enter(
     }
 }
 
-async fn sleep_for(duration: Duration, watchdog: Option<&mut WatchdogHandle>) {
+pub async fn sleep_for(duration: Duration, watchdog: Option<&mut WatchdogHandle>) {
     let deadline = Instant::now() + duration;
     let Some(watchdog) = watchdog else {
         Timer::at(deadline).await;

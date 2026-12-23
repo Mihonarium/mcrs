@@ -4,6 +4,8 @@ Engineering handoff · 22 December 2026 · [Mihonarium/mcrs](https://github.com/
 
 ## Start here
 
+See [BLUETOOTH.md](BLUETOOTH.md) for the later optional P1 companion experiment. The USB instructions below describe the earlier baseline.
+
 This is a dated field plan. See [EXPERIMENTS.md](EXPERIMENTS.md) for the integrated patch and branch layout. For the first hardware test use the pinned clean baseline below. Never apply single-radio.patch again to this branch.
 
 This plan assumes two devices believed to be Seeed SenseCAP Solar Node P1-Pro units in Berkeley, California. The SKU, revision, band, factory firmware and role of each are **unverified**. The owner wants resilient messaging during power and Internet outages. The immediate win is to prove a two-way link between two houses while preserving a recovery route. Start stock. Keep B untouched as a control while testing A. Avoid a firmware migration entirely if stock answers the immediate question.

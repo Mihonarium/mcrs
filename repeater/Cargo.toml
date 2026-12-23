@@ -4,6 +4,7 @@ version = "0.3.2"
 edition = "2024"
 
 [features]
+companion = []
 mqtt = ["dep:base64", "dep:sha1", "dep:embedded-tls", "dep:rand_core", "dep:time"]
 
 [dependencies]

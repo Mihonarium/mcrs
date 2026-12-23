@@ -4,6 +4,8 @@ pub mod cli;
 pub mod config;
 pub(crate) mod congestion;
 pub(crate) mod roof;
+#[cfg(feature="companion")]
+pub mod companion;
 use congestion::{Class, Control};
 mod crypto;
 pub mod discovery;

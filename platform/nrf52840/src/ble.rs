@@ -1,0 +1,195 @@
+//! Single-link Nordic UART peripheral. One MeshCore frame per write/notification.
+use core::cell::{Cell, RefCell};
+use embassy_time::{Instant, Timer};
+use heapless::Vec;
+use mcrs_repeater::{
+    app::{AppContext, companion::Companion},
+    platform::{Platform, Storage},
+};
+use nrf_softdevice::{
+    Softdevice,
+    ble::{
+        Connection, SecurityMode, gatt_server, peripheral,
+        security::{IoCapabilities, SecurityHandler},
+    },
+    raw,
+};
+
+#[nrf_softdevice::gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
+pub struct Uart {
+    #[characteristic(
+        uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+        write,
+        write_without_response,
+        security = "mitm"
+    )]
+    pub rx: Vec<u8, 244>,
+    #[characteristic(
+        uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e",
+        notify,
+        security = "mitm"
+    )]
+    pub tx: Vec<u8, 244>,
+}
+#[nrf_softdevice::gatt_server]
+pub struct Server {
+    pub uart: Uart,
+}
+
+struct Pair;
+impl SecurityHandler for Pair {
+    fn security_params(&self, _: &Connection) -> raw::ble_gap_sec_params_t {
+        let mut p = nrf_softdevice::ble::default_security_params();
+        p.set_mitm(1);
+        p.set_io_caps(self.io_capabilities().to_raw());
+        p.min_key_size = 16;
+        p
+    }
+    fn io_capabilities(&self) -> IoCapabilities {
+        IoCapabilities::DisplayOnly
+    }
+    fn display_passkey(&self, _: &[u8; 6]) {} // provisioned out of band
+}
+
+const PIN: &[u8] = env!("MCRS_BLE_PIN", "Set a unique six digit BLE passkey").as_bytes();
+const _: () = {
+    assert!(PIN.len() == 6);
+    let mut i = 0;
+    while i < 6 {
+        assert!(PIN[i].is_ascii_digit());
+        i += 1
+    }
+};
+
+pub fn enable() -> (&'static Softdevice, Server) {
+    let sd = Softdevice::enable(&nrf_softdevice::Config {
+        clock: Some(raw::nrf_clock_lf_cfg_t {
+            source: raw::NRF_CLOCK_LF_SRC_XTAL as u8,
+            accuracy: raw::NRF_CLOCK_LF_ACCURACY_50_PPM as u8,
+            rc_ctiv: 0,
+            rc_temp_ctiv: 0,
+        }),
+        conn_gap: Some(raw::ble_gap_conn_cfg_t {
+            conn_count: 1,
+            event_length: 6,
+        }),
+        conn_gatt: Some(raw::ble_gatt_conn_cfg_t { att_mtu: 247 }),
+        conn_gatts: Some(raw::ble_gatts_conn_cfg_t {
+            hvn_tx_queue_size: 6,
+        }),
+        common_vs_uuid: Some(raw::ble_common_cfg_vs_uuid_t { vs_uuid_count: 1 }),
+        gatts_attr_tab_size: Some(raw::ble_gatts_cfg_attr_tab_size_t {
+            attr_tab_size: 2048,
+        }),
+        gap_role_count: Some(raw::ble_gap_cfg_role_count_t {
+            adv_set_count: 1,
+            periph_role_count: 1,
+            central_role_count: 0,
+            central_sec_count: 0,
+            _bitfield_1: raw::ble_gap_cfg_role_count_t::new_bitfield_1(0),
+        }),
+        ..Default::default()
+    });
+    let opt = raw::ble_opt_t {
+        gap_opt: raw::ble_gap_opt_t {
+            passkey: raw::ble_gap_opt_passkey_t {
+                p_passkey: PIN.as_ptr(),
+            },
+        },
+    };
+    // SAFETY: tag matches the union variant, PIN is six static ASCII digits.
+    assert_eq!(
+        unsafe { raw::sd_ble_opt_set(raw::BLE_GAP_OPTS_BLE_GAP_OPT_PASSKEY, &opt) },
+        0
+    );
+    let server = Server::new(sd).unwrap();
+    (sd, server)
+}
+fn authenticated(c: &Connection) -> bool {
+    matches!(
+        c.security_mode(),
+        SecurityMode::Mitm | SecurityMode::LescMitm
+    )
+}
+pub async fn run<P: Platform, S: Storage>(
+    sd: &Softdevice,
+    server: &Server,
+    ctx: &AppContext<P, S>,
+) {
+    let mut app = Companion::new(ctx).await;
+    let id = ctx.public_key().await;
+    let name = alloc::format!("MeshCore-P1-{:02X}{:02X}", id[0], id[1]);
+    let mut scan = alloc::vec![name.len() as u8 + 1, 9];
+    scan.extend(name.as_bytes());
+    let adv = [
+        2, 1, 6, 17, 7, 0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 1,
+        0, 0x40, 0x6e,
+    ];
+    loop {
+        let ad = peripheral::ConnectableAdvertisement::ScannableUndirected {
+            adv_data: &adv,
+            scan_data: &scan,
+        };
+        let Ok(c) = peripheral::advertise_pairable(sd, ad, &Default::default(), &Pair).await else {
+            Timer::after_secs(1).await;
+            continue;
+        };
+        // The phone can also initiate pairing. Never authorize from a request alone.
+        let _ = c.request_security();
+        let subscribed = Cell::new(false);
+        let queue = RefCell::new(heapless::Deque::<Vec<u8, 244>, 6>::new());
+        let overflow = Cell::new(false);
+        let events = gatt_server::run(&c, server, |event| match event {
+            ServerEvent::Uart(UartEvent::TxCccdWrite { notifications }) => {
+                subscribed.set(notifications)
+            }
+            ServerEvent::Uart(UartEvent::RxWrite(data)) => {
+                if authenticated(&c)
+                    && subscribed.get()
+                    && queue.borrow_mut().push_back(data).is_err()
+                {
+                    overflow.set(true)
+                }
+            }
+        });
+        let process = async {
+            let start = Instant::now();
+            let mut tickle = false;
+            let mut started = false;
+            loop {
+                Timer::after_millis(40).await;
+                if overflow.get() {
+                    break;
+                }
+                if !authenticated(&c) || !subscribed.get() {
+                    if start.elapsed().as_secs() >= 45 {
+                        break;
+                    }
+                    continue;
+                }
+                let limit = usize::from(c.att_mtu().saturating_sub(3));
+                let notify = |bytes: &[u8]| {
+                    authenticated(&c)
+                        && bytes.len() <= limit
+                        && Vec::from_slice(bytes)
+                            .is_ok_and(|v| server.uart.tx_notify(&c, &v).is_ok())
+                };
+                if let Some(data) = queue.borrow_mut().pop_front() {
+                    if data.first() == Some(&1) && data.len() >= 8 {
+                        started = true
+                    }
+                    if data.first() == Some(&10) {
+                        tickle = false
+                    }
+                    if !app.command(ctx, &data, limit, notify) {
+                        break;
+                    }
+                } else if started && !tickle && limit >= 80 && app.waiting(ctx) {
+                    tickle = notify(&[0x83])
+                }
+            }
+        };
+        let _ = embassy_futures::select::select(events, process).await;
+        let _ = c.disconnect();
+    }
+}

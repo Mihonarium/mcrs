@@ -1,0 +1,174 @@
+//! MCRS repeater for the SenseCAP Solar Node P1 with a restricted BLE companion interface.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use defmt_rtt as _;
+use embassy_nrf::{
+    bind_interrupts,
+    gpio::{Input, Level, Output, OutputDrive, Pull},
+    interrupt::{self, InterruptExt, Priority},
+    nvmc::Nvmc,
+    peripherals,
+    rng::Rng,
+    spim::{self, Spim},
+};
+use embassy_time::Delay;
+use embedded_alloc::LlffHeap as Heap;
+use embedded_hal_bus::spi::ExclusiveDevice;
+use mcrs_nrf::{
+    HEAP_SIZE, NrfPlatform, NrfStorage,
+    battery::{BatteryConfig, NrfBattery},
+    sleep,
+};
+use mcrs_repeater::{
+    Repeater,
+    platform::{
+        NoConsole, NoDisplay,
+        led::{GpioLed, PinState},
+        sensors::{SensorReadings, Sensors},
+    },
+};
+use mcrs_sx1262::{BoardConfig, Sx1262, TcxoCtrlVoltage};
+use panic_probe as _;
+
+#[path = "../platform/nrf52840/src/ble.rs"]
+mod ble;
+struct NoTemp;
+impl Sensors for NoTemp {
+    async fn sample(&mut self, _: &mut SensorReadings) {}
+}
+
+const MODEL: &str = "SenseCAP Solar Node P1";
+
+#[global_allocator]
+static HEAP: Heap = Heap::empty();
+
+bind_interrupts!(struct Irqs {
+    SAADC => embassy_nrf::saadc::InterruptHandler;
+    TWISPI1 => spim::InterruptHandler<peripherals::TWISPI1>;
+});
+
+#[embassy_executor::main]
+async fn main(_spawner: embassy_executor::Spawner) -> ! {
+    unsafe {
+        embedded_alloc::init!(HEAP, HEAP_SIZE);
+    }
+
+    let mut config = embassy_nrf::config::Config::default();
+    config.lfclk_source = embassy_nrf::config::LfclkSource::ExternalXtal;
+    // Solar P1 (XIAO nRF52840 Plus) has the external components for the VDD DC/DC converter.
+    config.dcdc.reg1 = true;
+    config.gpiote_interrupt_priority = Priority::P3;
+    config.time_interrupt_priority = Priority::P3;
+    let p = embassy_nrf::init(config);
+    interrupt::SAADC.set_priority(Priority::P3);
+    interrupt::TWISPI1.set_priority(Priority::P3);
+
+    let mut nss = Output::new(p.P0_04, Level::High, OutputDrive::Standard);
+    let mut reset = Output::new(p.P0_28, Level::Low, OutputDrive::Standard);
+    let mut rx_enable = Output::new(p.P0_05, Level::Low, OutputDrive::Standard);
+
+    let mut battery = NrfBattery::new(
+        p.SAADC,
+        Irqs,
+        p.P0_31,
+        Some(Output::new(p.P0_14, Level::Low, OutputDrive::Standard)),
+        BatteryConfig::xiao(),
+    );
+    let mut storage = NrfStorage::new(Nvmc::new(p.NVMC));
+    let mut watchdog = sleep::check_startup_voltage(&mut battery, &mut storage, p.WDT).await;
+    // Leave storage read-only. Never mount for writing or reformat on this build.
+    let mut console = NoConsole;
+    reset.set_high();
+
+    let dio1 = Input::new(p.P0_03, Pull::Down);
+    let busy = Input::new(p.P0_29, Pull::None);
+
+    let mut spi_config = spim::Config::default();
+    spi_config.frequency = spim::Frequency::M2;
+    let mut spim = Spim::new(p.TWISPI1, Irqs, p.P1_13, p.P1_14, p.P1_15, spi_config);
+    let spi = ExclusiveDevice::new(&mut spim, &mut nss, Delay).unwrap();
+
+    let mut radio = Sx1262::new(
+        spi,
+        &mut reset,
+        dio1,
+        busy,
+        Some(&mut rx_enable),
+        Delay,
+        BoardConfig {
+            tcxo_ctrl: Some(TcxoCtrlVoltage::Ctrl1V8),
+            use_dcdc: true,
+        },
+    );
+    let mut seed = [0; 32];
+    {
+        let mut rng = Rng::new_blocking(p.RNG);
+        rng.set_bias_correction(true);
+        rng.blocking_fill_bytes(&mut seed);
+    }
+    let (sd, server) = ble::enable();
+    let platform = NrfPlatform::bluetooth(MODEL, seed, sd);
+
+    let mut led = GpioLed::new(
+        Output::new(p.P0_15, Level::Low, OutputDrive::Standard),
+        PinState::High,
+    )
+    .unwrap();
+    let mut display = NoDisplay;
+    let mut button = Input::new(p.P1_07, Pull::Up);
+    let mut sensors = NoTemp;
+    let repeater = Repeater::new(
+        platform,
+        storage,
+        &mut radio,
+        &mut console,
+        &mut display,
+        &mut button,
+        &mut battery,
+        &mut sensors,
+        &mut led,
+    );
+    let context = repeater.context();
+    if !context
+        .with_config(|c| {
+            c.identity_label() == "storage"
+                && c.radio().validate().is_ok()
+                && !c.remote_cli_password().is_empty()
+                && c.remote_cli_password() != "meshcore"
+        })
+        .await
+    {
+        loop {
+            watchdog.pet();
+            embassy_time::Timer::after_secs(1).await;
+        }
+    }
+    let request = repeater
+        .run(
+            true,
+            embassy_futures::join::join(sd.run(), ble::run(sd, &server, context)),
+            || watchdog.pet(),
+        )
+        .await;
+    battery.shutdown();
+    let asleep = sleep::shutdown_radio(&mut radio).await;
+    drop(radio);
+    rx_enable.set_low();
+    drop(spim);
+    if !asleep {
+        reset.set_low();
+    }
+    // POWER/CLOCK belong to S140 until reset.
+    if let mcrs_repeater::SleepRequest::Hibernate(duration) = request {
+        sleep::sleep_for(
+            embassy_time::Duration::from_secs(duration.as_secs()),
+            Some(&mut watchdog),
+        )
+        .await;
+    }
+    // The normal startup voltage gate checks for recovery before enabling BLE.
+    cortex_m::peripheral::SCB::sys_reset()
+}

@@ -278,7 +278,10 @@ fn response_nonce<P: Platform, S: Storage>(
     [digest[0], digest[1], digest[2], digest[3]]
 }
 
-fn encrypt_payload(shared_secret: &[u8; 32], plaintext: &[u8]) -> Option<([u8; 2], Vec<u8>)> {
+pub(super) fn encrypt_payload(
+    shared_secret: &[u8; 32],
+    plaintext: &[u8],
+) -> Option<([u8; 2], Vec<u8>)> {
     let padded_len = plaintext.len().next_multiple_of(16);
     let mut ciphertext = Vec::with_capacity(padded_len);
     ciphertext.extend_from_slice(plaintext);
@@ -292,7 +295,7 @@ fn encrypt_payload(shared_secret: &[u8; 32], plaintext: &[u8]) -> Option<([u8; 2
     Some((mac_for_ciphertext(shared_secret, &ciphertext)?, ciphertext))
 }
 
-fn decrypt_payload(shared_secret: &[u8; 32], ciphertext: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn decrypt_payload(shared_secret: &[u8; 32], ciphertext: &[u8]) -> Option<Vec<u8>> {
     let mut plaintext = ciphertext.to_vec();
     let cipher = Aes128::new_from_slice(&shared_secret[..16]).ok()?;
 
@@ -311,7 +314,7 @@ fn verify_direct_mac(shared_secret: &[u8; 32], payload: &DirectEncryptedPayload)
     mac_for_ciphertext(shared_secret, &payload.ciphertext).is_some_and(|mac| mac == payload.mac)
 }
 
-fn mac_for_ciphertext(shared_secret: &[u8; 32], ciphertext: &[u8]) -> Option<[u8; 2]> {
+pub(super) fn mac_for_ciphertext(shared_secret: &[u8; 32], ciphertext: &[u8]) -> Option<[u8; 2]> {
     let Ok(mut mac) = <HmacSha256 as KeyInit>::new_from_slice(shared_secret) else {
         return None;
     };
@@ -321,13 +324,13 @@ fn mac_for_ciphertext(shared_secret: &[u8; 32], ciphertext: &[u8]) -> Option<[u8
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::vec;
 
     use super::{super::identity::PrivateKey, *};
 
-    struct TestPlatform;
-    struct TestDelay;
+    pub(crate) struct TestPlatform;
+    pub(crate) struct TestDelay;
 
     impl embedded_hal_async::delay::DelayNs for TestDelay {
         async fn delay_ns(&mut self, _: u32) {}
@@ -371,7 +374,7 @@ mod tests {
         }
     }
 
-    fn ready<T>(future: impl core::future::Future<Output = T>) -> T {
+    pub(crate) fn ready<T>(future: impl core::future::Future<Output = T>) -> T {
         use core::task::{Context, Poll, Waker};
         match core::pin::pin!(future)
             .as_mut()

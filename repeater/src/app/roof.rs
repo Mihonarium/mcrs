@@ -12,6 +12,8 @@ struct Sample {
     rssi: i16,
     snr: i16,
     hops: usize,
+    #[cfg(feature = "companion")]
+    path_byte: u8,
 }
 #[derive(Default)]
 pub(crate) struct Roof {
@@ -72,6 +74,17 @@ impl Window {
     }
 }
 impl Roof {
+    #[cfg(feature = "companion")]
+    pub(super) fn subscribe_public(&self, hash: u8) {
+        self.channel.set(Some(hash));
+    }
+    #[cfg(feature = "companion")]
+    pub(super) fn pop_public(&self) -> Option<(Vec<u8>, i16, u8)> {
+        self.inbox
+            .borrow_mut()
+            .pop_front()
+            .map(|s| (s.data, s.snr, s.path_byte))
+    }
     #[cfg(test)]
     pub(crate) fn sim_standby(&self, channel: u8) {
         self.channel.set(Some(channel));
@@ -160,6 +173,11 @@ impl Roof {
                     data,
                     rssi,
                     snr,
+                    #[cfg(feature = "companion")]
+                    path_byte: p
+                        .normal_path()
+                        .and_then(|p| p.encoded_length_byte().ok())
+                        .unwrap_or(0xff),
                     hops: p.normal_path().map_or(usize::MAX, |path| path.hop_count()),
                 });
             }
@@ -190,6 +208,11 @@ impl Roof {
             data,
             rssi,
             snr,
+            #[cfg(feature = "companion")]
+            path_byte: p
+                .normal_path()
+                .and_then(|p| p.encoded_length_byte().ok())
+                .unwrap_or(0xff),
             hops: p.normal_path().map_or(usize::MAX, |path| path.hop_count()),
         });
     }
