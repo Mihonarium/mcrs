@@ -46,6 +46,11 @@ pub trait Radio {
     /// runs without the radio if it fails.
     fn start(&mut self, config: RadioConfig) -> impl Future<Output = Result<(), ()>>;
 
+    #[cfg(feature = "phone-radio")]
+    fn retune(&mut self, _: RadioConfig) -> impl Future<Output = Result<(), ()>> {
+        async { Err(()) }
+    }
+
     fn start_receive(&mut self) -> impl Future<Output = Result<(), ()>>;
 
     fn wait_for_irq(&mut self) -> impl Future<Output = Result<(), ()>>;

@@ -47,10 +47,15 @@ littlefs-rust = { package = "littlefs2-rust", version = "0.1.0", default-feature
 nrf-softdevice = { git = "https://github.com/navmad/FerrixCore.git", rev = "6b3152f7700b2100fceb5f4cea8427c28747c100", optional=true, features=["s140","nrf52840","ble-peripheral","ble-gatt-server","ble-sec","critical-section-impl","evt-max-size-512"] }
 heapless = {version="0.8",optional=true}
 
+critical-section = { version="1.2", optional=true }
+embedded-storage-async = { version="0.4", optional=true }
+
 [features]
 default = ["bare"]
 bare = ["cortex-m/critical-section-single-core"]
-ble = ["dep:nrf-softdevice","dep:heapless","mcrs-repeater/companion"]
+ble-radio = ["ble","mcrs-repeater/phone-radio","mcrs-sx1262/phone-radio"]
+ble-store = ["ble","dep:embedded-storage-async"]
+ble = ["dep:critical-section","dep:nrf-softdevice","dep:heapless","mcrs-repeater/companion"]
 
 [profile.release]
 opt-level = 3

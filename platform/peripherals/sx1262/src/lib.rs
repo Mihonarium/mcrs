@@ -181,6 +181,11 @@ where
         }
     }
 
+    #[cfg(feature = "phone-radio")]
+    async fn retune(&mut self, config: RadioConfig) -> Result<(), ()> {
+        self.started()?.retune(config).await.map_err(|_| ())
+    }
+
     async fn start_receive(&mut self) -> Result<(), ()> {
         let log_fmt = self.log_fmt;
         self.started()?.start_receive().await.map_err(|error| {
@@ -331,6 +336,40 @@ where
                 .div_ceil(u64::from(config.bandwidth.hz())) as u32
                 + 2_000,
         })
+    }
+
+    #[cfg(feature = "phone-radio")]
+    async fn retune(&mut self, config: RadioConfig) -> Result<(), RadioError> {
+        let modulation = self.chip.create_modulation_params(
+            spreading_factor(config.spreading_factor),
+            bandwidth(config.bandwidth),
+            coding_rate(config.coding_rate),
+            config.receive_frequency_hz,
+        )?;
+        let rx = self.chip.create_packet_params(
+            RadioConfig::PREAMBLE_LENGTH,
+            IMPLICIT_HEADER,
+            MAX_PAYLOAD_LEN,
+            CRC_ON,
+            IQ_INVERTED,
+            &modulation,
+        )?;
+        self.listening = false;
+        self.chip.set_standby().await?;
+        self.chip
+            .calibrate_image(config.receive_frequency_hz)
+            .await?;
+        self.chip.set_modulation_params(&modulation).await?;
+        self.chip.set_channel(config.receive_frequency_hz).await?;
+        self.modulation_params = modulation;
+        self.rx_packet_params = rx;
+        self.receive_timeout_ms = config.packet_airtime_ms(usize::from(MAX_PAYLOAD_LEN))
+            + u32::from(RadioConfig::PREAMBLE_LENGTH) * config.symbol_time_ms();
+        self.cad_duration_us = (9_000_000u64 << config.spreading_factor.factor())
+            .div_ceil(u64::from(config.bandwidth.hz())) as u32
+            + 2000;
+        self.config = config;
+        self.start_receive().await
     }
 
     async fn start_receive(&mut self) -> Result<(), RadioError> {

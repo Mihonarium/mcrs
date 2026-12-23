@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 companion = []
+phone-radio = ["companion"]
 mqtt = ["dep:base64", "dep:sha1", "dep:embedded-tls", "dep:rand_core", "dep:time"]
 
 [dependencies]

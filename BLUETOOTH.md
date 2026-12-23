@@ -6,7 +6,7 @@
 
 Read [the hardware handoff](P1-PRO.md) first. Confirm the exact board, pinout, power controls, 32 kHz crystal, S140 7.3.0 installation, application origin 0x27000, filesystem boundaries, physical recovery procedure and matching rollback image. A P1-Pro label alone proves none of these. Leave unit B unchanged. This experiment has no USB console, Bluetooth update service or software bootloader entry. A working hardware reset and recovery path are essential. Do not replace a bootloader or SoftDevice to test this branch.
 
-The BLE build deliberately never initializes writable LittleFS. It needs an existing readable MCRS configuration, valid radio parameters and a nonempty remote password other than the factory default. Missing prerequisites leave the application idle. A stock node cannot be converted directly with this build. **The ordinary USB firmware can format flash on startup.** Follow the recovery and data-preservation checks before even considering it. Verify the effective regional radio configuration and forwarding policy separately. Use the same reviewed private MCRS_PROFILE for both builds because saved settings can be deltas. Generic defaults are unsuitable for Berkeley. Successful startup can cause radio traffic without phone activity.
+The BLE build never initializes writable LittleFS. The optional ble-store build writes a separate journal. It needs an existing readable MCRS configuration, valid radio parameters and a nonempty remote password other than the factory default. Missing prerequisites leave the application idle. A stock node cannot be converted directly with this build. **The ordinary USB firmware can format flash on startup.** Follow the recovery and data-preservation checks before even considering it. Verify the effective regional radio configuration and forwarding policy separately. Use the same reviewed private MCRS_PROFILE for both builds because saved settings can be deltas. Generic defaults are unsuitable for Berkeley. Successful startup can cause radio traffic without phone activity.
 
 ## Offline build
 
@@ -14,6 +14,7 @@ Use separate builds for USB and BLE. Rust 1.100.0, thumbv7em-none-eabi, GNU nm a
 
 ```bash
 cargo test --locked -p mcrs-repeater --features companion --lib
+cargo test --locked -p mcrs-repeater --features phone-radio --lib
 cd platform/nrf52840
 read -rs -p 'Local six-digit BLE passkey ' MCRS_BLE_PIN
 export MCRS_BLE_PIN
@@ -25,21 +26,44 @@ cargo build --locked --release --bin mcrs-solar-p1
 
 The checker examines the ELF layout and five interrupt vectors. It cannot prove SoftDevice runtime RAM requirements, boot, radio safety or device compatibility. No image conversion or flashing is performed.
 
-## Scope
+## What the phone can do
 
-- The advertising name starts with MeshCore-P1- and ends with two public key bytes in hex. One phone at a time. Nordic UART Service, one raw companion command per RX write, one response per TX notification. Enable notifications and negotiate ATT MTU 247 where supported. The device-info response alone requires MTU 83. Larger messages need more. A too-large pending message blocks further reads until a larger MTU is available.
-- Requires authenticated encrypted pairing with a 16-byte link key. No saved bonds. Expect to pair again after disconnect. A static PIN and legacy pairing have limitations. No claim of secure connections mode or protection from radio denial of service. No BLE admin shell, identity export or radio settings writes.
-- Device query, app start, empty contact sync, clock read and forward-only adjustment, battery voltage, Public channel lookup, plain Public channel send, waiting notifications and inbox sync. No private channels, DMs, contact management, app provisioning or reliable delivery receipts. Public traffic is readable and forgeable by others. Do not put private information in it.
-- Up to 121 UTF-8 bytes for sender name and outgoing text combined. Send success means locally queued. The eight-entry RAM inbox drops the oldest queued sample on overflow. One additional pending message is retained until the stack accepts its notification. A disconnect after acceptance can still lose it. Reboot clears the inbox. This is unsuitable as a durable mailbox.
-- The BLE dependency is the [patched Embassy wrapper in FerrixCore](https://github.com/navmad/FerrixCore/tree/6b3152f7700b2100fceb5f4cea8427c28747c100/vendor/nrf-softdevice). The crates.io version pulled in a conflicting interrupt table. The wrapper also handles stale disconnect events. Nordic S140 is a separate binary. BLE uses its RNG API and interrupt handling. USB, die temperature and writable storage are omitted in this build.
-- Wire reference [MeshCore companion source](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp). The app may require additional commands. Check its actual behavior before relying on this.
+[MeshCore companion wire reference](https://github.com/meshcore-dev/MeshCore/blob/a2921870ce519bc05db29e1a8aa6d717ba19624c/examples/companion_radio/MyMesh.cpp). The firmware reports protocol 8 with partial command coverage. Verify the exact app version. The pinned [FerrixCore wrapper](https://github.com/navmad/FerrixCore/tree/6b3152f7700b2100fceb5f4cea8427c28747c100/vendor/nrf-softdevice) avoids conflicting interrupt definitions. Nordic S140 is still a separate binary.
 
-## First physical checks still outstanding
+- One phone, MeshCore-P1- followed by two public key bytes in hex. Nordic UART, one frame per write or notification. Subscribe and negotiate ATT MTU 247. Device info needs 83 and contact records need 151. A queued message larger than the connection limit requires reconnecting with a larger MTU. Oversized unsolicited updates can be dropped. Resync explicitly.
+- Authenticated encrypted pairing with a 16-byte link key and a static passkey. A successful new pairing replaces the last bond. No assurance of LE Secure Connections or resistance to radio denial of service.
+- Initialization, name, battery, forward-only time setting, basic statistics, path hash width and manual contact settings. The companion and repeater share one identity. A chat advert and a repeater advert may replace each other in other clients. Test this before using both roles.
+- Up to 40 contacts. Contact synchronization, edits, removal, path reset, lookup, signed advert import, cached advert export and sharing. Auto-add requires manual mode off and a type mask. No automatic eviction. Manually entered records alone cannot supply a signed advert.
+- Eight 128-bit channel slots, Public initially in slot zero, private channels and binary channel data. Public is readable and forgeable. Verify the slot and key after every restart before sending anything sensitive. Changing a key clears queued messages for that slot.
+- Up to 158 UTF-8 bytes total across the sender name and channel text, up to 160 text bytes in ordinary direct messages. Packet size and path length can impose tighter limits. The USB sender has separate limits.
+- Encrypted direct messaging to contacts, duplicate suppression, ACK reporting, path learning from matched replies and client-driven retries. Up to 16 pending receipts for 120 seconds. Matching local messages stop at the destination. Unmatched traffic still goes through forwarding policy.
+- Remote login, status, telemetry requests, binary and anonymous requests, route discovery, remote text commands, room post reception and catch-up cursor. Serialize requests. There is one pending non-chat request and one keepalive session. The roof is a room client. See [Terp comparison](TERP.md).
 
-After independent board and recovery verification and permission for live tests, use one bench unit. Check boot stability and watchdog, wrong PIN rejection, correct pairing, service discovery, MTU, app initialization, battery and exact radio settings. Check disconnect and reconnect, repeated pairing, messages arriving while disconnected, two-byte paths and simultaneous relay traffic against a known good endpoint in an isolated test environment. Measure current draw, low-voltage recovery and phone range with the enclosure closed. Confirm USB firmware rollback and preserved identity before considering outdoor use. Do not use the public mesh for load tests.
+### What a receipt means
 
-## Offline evidence for this revision
+A successful send command means local queue admission. A MeshCore acknowledgement is a short radio-level indication. It cannot establish durable storage, phone delivery or human reading. Channel messages have no individual receipts. The radio task receives while the phone is away. The 24-message inbox reserves four entries for direct traffic. New direct messages with no room are left unacknowledged. Bluetooth stack acceptance dequeues the message, so a disconnect during delivery can still lose it. Contact removal also removes queued direct messages from that peer.
 
-The companion-enabled repeater library suite passed 165 tests with two ignored. The session test covers phone initialization, malformed commands, admission to the radio queue, both message response versions, path width and failed-notification retry. A separate Python meshcore 2.3.25 MessageReader decoded the Rust test's emitted frames, including `P1: test` at 3 dB with both one- and two-byte paths. The independent Public packet vector caught a channel hash error during development. Only the original 16 key bytes enter the channel hash.
+### Optional build switches
 
-With Rust 1.100.0 and fixture settings, the BLE release ELF ended at 0xCBB68 exclusive, below the 0xED000 filesystem boundary. The interrupt checker passed. These are offline checks using local source copies of the pinned Git dependencies and locked Cargo resolution. Different profiles and revision strings can change image size. No test passkey, image, device config or live data is committed.
+Replace the feature list in the BLE command above. Keep both additions off initially.
+
+| Features | Behavior |
+| --- | --- |
+| ble | RAM-only contacts, settings, inbox and bond. Reboot loses them. Radio configuration comes from MCRS. |
+| ble,ble-store | Adds two alternating 16 KiB banks at 0xE5000 through 0xECFFF. Run the ELF checker with --store after the filename. |
+| ble,ble-radio | Allows temporary radio parameters and power changes after boot on 902–928 MHz. The entire nominal bandwidth must fit, and boot power is the ceiling. |
+| ble-store,ble-radio | Both additions, with ble implied. Use --store for the checker. |
+
+Storage checkpoints changed state at 120-second intervals using S140 flash calls, readback and a final commit word. **Plaintext at rest**, including channel keys, bond material and unread messages. A power cut can lose changes or replay delivered messages. An interrupted first save or unrecognized nonblank data with no valid bank can leave the device idle. Never erase unknown pages to get past that check. Firmware installation can overwrite the journal. The clock, cached adverts, pending requests, receipts and live sessions are volatile. Validate flash wear, stack space, watchdog timing and recovery on a sacrificial bench device before enabling storage outdoors.
+
+Radio changes wait for the radio loop and are temporary even with storage enabled. A failed retune attempts rollback. Failure of rollback requests reboot. App commands cannot change the repeater policy. The range check is a hardware guard, not regulatory validation.
+
+No BLE local admin shell, reset, OTA update, private identity import/export, arbitrary signing, PIN change, raw injection, GPS configuration or scoped companion floods. No full stock command parity. These builds preserve the separate USB target.
+
+## Verification and remaining bench work
+
+Offline tests exercise corrupted messages, lost ACK and retry, learned direct routes, private text and binary frames, contact backpressure, registration and status against the MCRS repeater handler, interrupted snapshots, full inbox, room retry after restart and deferred retune failure. These use software peers and fixture data. They do not measure real RF, S140 scheduling, flash endurance or app compatibility.
+
+After independent board and recovery verification and authorization for live testing, use one bench unit. Confirm boot stability, watchdog, wrong PIN rejection, correct pairing, service discovery, MTU, app initialization, battery and radio settings. Test disconnect, re-pair, full contact and message queues, two-byte paths, concurrent forwarding and private messages both ways against a known stock endpoint in isolation. Verify identity, settings and rollback. Measure current and phone range from indoors with the enclosure closed. Do not use the public mesh for load tests.
+
+Rust 1.100.0 fixture run with locked dependencies and local copies of the pinned Git sources passed 173 companion tests and 174 with phone-radio, with two ignored in each suite. The suites overlap. The release BLE ELF ended at 0xD3070 exclusive, and the combined storage and radio build at 0xD60B8. Both passed the five-vector and layout checks. The ordinary USB release target compiled. Recheck the exact local build. Only source and documentation are published.

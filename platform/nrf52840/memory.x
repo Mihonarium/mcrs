@@ -9,7 +9,7 @@ MEMORY
   */
   /* Boards with S140 6.1.1 override the default origin at link time. */
   FLASH (rx)     : ORIGIN = DEFINED(__application_origin) ? __application_origin : 0x27000,
-                   LENGTH = 0xED000 - (DEFINED(__application_origin) ? __application_origin : 0x27000)
+                   LENGTH = (DEFINED(__phone_store) ? __phone_store : 0xED000) - (DEFINED(__application_origin) ? __application_origin : 0x27000)
 
   /*
      Nothing is linked into the next two regions. With no attributes, the linker never

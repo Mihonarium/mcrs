@@ -3,7 +3,7 @@ use core::cell::{Cell, RefCell};
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
 use mcrs_repeater::{
-    app::{AppContext, companion::Companion},
+    app::AppContext,
     platform::{Platform, Storage},
 };
 use nrf_softdevice::{
@@ -36,11 +36,32 @@ pub struct Server {
     pub uart: Uart,
 }
 
+use nrf_softdevice::ble::{EncryptionInfo, IdentityKey, MasterId};
+// Keep a single bonded phone. A second successful pairing replaces it.
+static BOND: critical_section::Mutex<Cell<Option<(MasterId, EncryptionInfo)>>> =
+    critical_section::Mutex::new(Cell::new(None));
+#[cfg(feature = "ble-store")]
+#[path = "phone_flash.rs"]
+pub mod flash;
 struct Pair;
 impl SecurityHandler for Pair {
+    fn can_bond(&self, _: &Connection) -> bool {
+        true
+    }
+    fn on_bonded(&self, _: &Connection, id: MasterId, key: EncryptionInfo, _: IdentityKey) {
+        critical_section::with(|cs| BOND.borrow(cs).set(Some((id, key))));
+    }
+    fn get_key(&self, _: &Connection, id: MasterId) -> Option<EncryptionInfo> {
+        critical_section::with(|cs| BOND.borrow(cs).get())
+            .filter(|(saved, _)| *saved == id)
+            .map(|(_, key)| key)
+    }
     fn security_params(&self, _: &Connection) -> raw::ble_gap_sec_params_t {
         let mut p = nrf_softdevice::ble::default_security_params();
         p.set_mitm(1);
+        p.set_bond(1);
+        p.kdist_own.set_enc(1);
+        p.kdist_peer.set_id(1);
         p.set_io_caps(self.io_capabilities().to_raw());
         p.min_key_size = 16;
         p
@@ -111,12 +132,19 @@ fn authenticated(c: &Connection) -> bool {
         SecurityMode::Mitm | SecurityMode::LescMitm
     )
 }
+pub async fn maintain<P: Platform, S: Storage>(ctx: &AppContext<P, S>) {
+    loop {
+        Timer::after_secs(1).await;
+        if let Some(app) = ctx.phone.borrow_mut().as_mut() {
+            app.maintain(ctx)
+        }
+    }
+}
 pub async fn run<P: Platform, S: Storage>(
     sd: &Softdevice,
     server: &Server,
     ctx: &AppContext<P, S>,
 ) {
-    let mut app = Companion::new(ctx).await;
     let id = ctx.public_key().await;
     let name = alloc::format!("MeshCore-P1-{:02X}{:02X}", id[0], id[1]);
     let mut scan = alloc::vec![name.len() as u8 + 1, 9];
@@ -136,6 +164,7 @@ pub async fn run<P: Platform, S: Storage>(
         };
         // The phone can also initiate pairing. Never authorize from a request alone.
         let _ = c.request_security();
+        ctx.phone.borrow_mut().as_mut().unwrap().reconnect();
         let subscribed = Cell::new(false);
         let queue = RefCell::new(heapless::Deque::<Vec<u8, 244>, 6>::new());
         let overflow = Cell::new(false);
@@ -174,6 +203,11 @@ pub async fn run<P: Platform, S: Storage>(
                         && Vec::from_slice(bytes)
                             .is_ok_and(|v| server.uart.tx_notify(&c, &v).is_ok())
                 };
+                let mut state = ctx.phone.borrow_mut();
+                let Some(app) = state.as_mut() else { break };
+                if started && app.pump(limit, notify) {
+                    continue;
+                }
                 if let Some(data) = queue.borrow_mut().pop_front() {
                     if data.first() == Some(&1) && data.len() >= 8 {
                         started = true
@@ -184,7 +218,7 @@ pub async fn run<P: Platform, S: Storage>(
                     if !app.command(ctx, &data, limit, notify) {
                         break;
                     }
-                } else if started && !tickle && limit >= 80 && app.waiting(ctx) {
+                } else if started && !tickle && limit >= 80 && app.waiting() {
                     tickle = notify(&[0x83])
                 }
             }

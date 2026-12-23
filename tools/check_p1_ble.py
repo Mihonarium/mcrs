@@ -10,7 +10,8 @@ def check(ok, message):
         raise SystemExit(message)
 
 
-def verify(path):
+def verify(path, store=False):
+    flash_end = 0xE5000 if store else 0xED000
     elf = path.read_bytes()
     check(elf[:6] == b"\x7fELF\x01\x01", "expected little-endian ELF32")
     machine, _, entry, offset = struct.unpack_from("<HIII", elf, 18)
@@ -25,7 +26,7 @@ def verify(path):
         if kind != 1:
             continue
         if size:
-            check(0x27000 <= pa <= pa + size <= 0xED000, "outside application flash")
+            check(0x27000 <= pa <= pa + size <= flash_end, "outside application flash")
             check(pos + size <= len(elf), "truncated segment")
             end = max(end, pa + size)
         if flags & 2:
@@ -48,4 +49,4 @@ def verify(path):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]))
+    verify(Path(sys.argv[1]), "--store" in sys.argv[2:])

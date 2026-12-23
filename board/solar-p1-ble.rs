@@ -146,10 +146,25 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             embassy_time::Timer::after_secs(1).await;
         }
     }
+    let app = mcrs_repeater::app::companion::Companion::new(context).await;
+    #[cfg(feature = "ble-store")]
+    if !ble::flash::init(sd, context, app, _spawner) {
+        // Invalid or unrecognized journal. Never format it on startup.
+        loop {
+            watchdog.pet();
+            embassy_time::Timer::after_secs(1).await;
+        }
+    }
+    #[cfg(not(feature = "ble-store"))]
+    context.phone.replace(Some(app));
     let request = repeater
         .run(
             true,
-            embassy_futures::join::join(sd.run(), ble::run(sd, &server, context)),
+            embassy_futures::join::join3(
+                sd.run(),
+                ble::run(sd, &server, context),
+                ble::maintain(context),
+            ),
             || watchdog.pet(),
         )
         .await;

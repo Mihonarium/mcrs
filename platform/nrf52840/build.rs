@@ -26,6 +26,9 @@ fn main() {
     // `memory.x` is changed.
     println!("cargo:rerun-if-changed=memory.x");
 
+    if env::var_os("CARGO_FEATURE_BLE_STORE").is_some() {
+        println!("cargo:rustc-link-arg-bin=mcrs-solar-p1-ble=--defsym=__phone_store=0xE5000");
+    }
     // RAK4631 and T096 ship S140 6.1.1.
     println!("cargo:rustc-link-arg-bin=mcrs-rak4631=--defsym=__application_origin=0x26000");
     println!("cargo:rustc-link-arg-bin=mcrs-heltec-t096=--defsym=__application_origin=0x26000");

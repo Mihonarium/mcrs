@@ -23,7 +23,11 @@ pub mod usb_console;
 pub use littlefs::NrfStorage;
 
 /// The heap the repeater's tables and queues are allocated from.
+#[cfg(not(feature = "ble"))]
 pub const HEAP_SIZE: usize = 72 * 1024;
+// Contact cache, bounded inbox and optional pair of snapshot buffers.
+#[cfg(feature = "ble")]
+pub const HEAP_SIZE: usize = 144 * 1024;
 const MEMORY_PROFILE: MemoryProfile = MemoryProfile::new(HEAP_SIZE, 8, 24, 64, 256);
 
 /// https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/master/src/main.c#L96

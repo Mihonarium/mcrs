@@ -1,11 +1,11 @@
 pub(crate) mod acl;
 pub(crate) mod battery;
 pub mod cli;
+#[cfg(feature = "companion")]
+pub mod companion;
 pub mod config;
 pub(crate) mod congestion;
 pub(crate) mod roof;
-#[cfg(feature="companion")]
-pub mod companion;
 use congestion::{Class, Control};
 mod crypto;
 pub mod discovery;
@@ -124,6 +124,8 @@ type AppMutex<T> = Mutex<CriticalSectionRawMutex, T>;
 
 pub struct AppContext<P, S> {
     pub platform: P,
+    #[cfg(feature = "companion")]
+    pub phone: RefCell<Option<companion::Companion>>,
     boot_radio: config::RadioConfig,
     config: AppMutex<config::AppConfig>,
     storage: AppMutex<S>,
@@ -174,6 +176,8 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
 
         Self {
             platform,
+            #[cfg(feature = "companion")]
+            phone: RefCell::new(None),
             boot_radio: config.radio(),
             config: Mutex::new(config),
             storage: Mutex::new(storage),
@@ -1142,6 +1146,8 @@ where
     R: crate::platform::Radio,
     D: DelayNs,
 {
+    #[cfg(feature = "phone-radio")]
+    let mut radio_config = radio_config;
     let mut receive_buffer = [0u8; RECEIVE_BUFFER_LEN];
     let duty_cycle_percent = context
         .with_config(|config| config.duty_cycle_percent())
@@ -1151,6 +1157,33 @@ where
 
     loop {
         health.radio_progress();
+        #[cfg(feature = "phone-radio")]
+        {
+            let request = context
+                .phone
+                .borrow_mut()
+                .as_mut()
+                .and_then(|a| a.retune.take());
+            if let Some(next) = request {
+                // A change is an explicit interruption. Never move queued traffic
+                // to a new channel or reset the airtime budget.
+                let ok = if context.outbound.len() != 0 || !context.inbound.is_empty() {
+                    false
+                } else if radio.retune(next).await.is_ok() {
+                    radio_config = next;
+                    let _ = context.config.lock().await.set_radio(next);
+                    true
+                } else {
+                    if radio.retune(radio_config).await.is_err() {
+                        context.platform.reboot()
+                    }
+                    false
+                };
+                if let Some(a) = context.phone.borrow_mut().as_mut() {
+                    a.retuned(radio_config, ok)
+                }
+            }
+        }
         // Use the settings passed to Radio::start, even if saved settings
         // change before the next reboot.
         let wait = if let Some(until_ms) =
@@ -1276,6 +1309,12 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                 .control
                 .roof
                 .receive(&protocol_packet, event.rssi, event.snr_quarters);
+            #[cfg(feature = "companion")]
+            let consumed = context
+                .phone
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|app| app.receive(context, &protocol_packet, event.snr_quarters));
             let region = context.packet_region_label(&protocol_packet).await;
             protocol_log::log_packet(&protocol_packet, region.as_deref());
             let node_hash = context.node_hash().await;
@@ -1319,6 +1358,10 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                 if result.is_err() {
                     error!("Discovery response: outbound queue full");
                 }
+            }
+            #[cfg(feature = "companion")]
+            if consumed {
+                return;
             }
             apply_repeater_rules(context, protocol_packet, event.snr_quarters, &node_hash).await;
         }
@@ -1593,6 +1636,15 @@ where
         return RadioWait::OutboundDue;
     }
 
+    #[cfg(feature = "phone-radio")]
+    if context
+        .phone
+        .borrow()
+        .as_ref()
+        .is_some_and(|a| a.retune.is_some())
+    {
+        return RadioWait::OutboundChanged;
+    }
     if radio.start_receive().await.is_err() {
         return RadioWait::Irq(Err(()));
     }
