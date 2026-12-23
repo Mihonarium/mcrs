@@ -1,5 +1,6 @@
 //! Single-link Nordic UART peripheral. One MeshCore frame per write/notification.
 use core::cell::{Cell, RefCell};
+use embassy_nrf::usb::vbus_detect::{SoftwareVbusDetect, VbusDetect};
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
 use mcrs_repeater::{
@@ -131,6 +132,40 @@ fn authenticated(c: &Connection) -> bool {
         c.security_mode(),
         SecurityMode::Mitm | SecurityMode::LescMitm
     )
+}
+/// Runs S140 and tells USB about its cable. S140 owns POWER and CLOCK, so the
+/// USB driver can't watch them itself.
+pub async fn drive(sd: &Softdevice, vbus: &SoftwareVbusDetect) {
+    let watch = async {
+        let mut ready = false;
+        loop {
+            let (mut power, mut clock) = (0, 0);
+            // SAFETY: S140 is enabled and writes only to these two locals.
+            let known = unsafe {
+                raw::sd_power_usbregstatus_get(&mut power) == 0
+                    && raw::sd_clock_hfclk_is_running(&mut clock) == 0
+            };
+            let cable = power & 1 != 0;
+            if known && cable != vbus.is_usb_detected() {
+                // USB needs the crystal. S140 otherwise runs it only for BLE.
+                // SAFETY: S140 is enabled and neither call takes a pointer.
+                unsafe {
+                    if cable {
+                        raw::sd_clock_hfclk_request()
+                    } else {
+                        raw::sd_clock_hfclk_release()
+                    }
+                };
+                vbus.detected(cable);
+                ready = false;
+            } else if known && !ready && power & 2 != 0 && clock != 0 {
+                vbus.ready();
+                ready = true;
+            }
+            Timer::after_millis(100).await;
+        }
+    };
+    embassy_futures::join::join(sd.run(), watch).await;
 }
 pub async fn maintain<P: Platform, S: Storage>(ctx: &AppContext<P, S>) {
     loop {

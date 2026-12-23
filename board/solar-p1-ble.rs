@@ -1,4 +1,5 @@
-//! MCRS repeater for the SenseCAP Solar Node P1 with a restricted BLE companion interface.
+//! MCRS repeater for the SenseCAP Solar Node P1 with a restricted BLE companion
+//! interface and the USB terminal.
 #![no_std]
 #![no_main]
 
@@ -13,6 +14,7 @@ use embassy_nrf::{
     peripherals,
     rng::Rng,
     spim::{self, Spim},
+    usb::vbus_detect::SoftwareVbusDetect,
 };
 use embassy_time::Delay;
 use embedded_alloc::LlffHeap as Heap;
@@ -20,12 +22,13 @@ use embedded_hal_bus::spi::ExclusiveDevice;
 use mcrs_nrf::{
     HEAP_SIZE, NrfPlatform, NrfStorage,
     battery::{BatteryConfig, NrfBattery},
-    sleep,
+    sleep, usb_console,
 };
 use mcrs_repeater::{
     Repeater,
+    app::config::AppConfig,
     platform::{
-        NoConsole, NoDisplay,
+        LocalConsole, NoDisplay,
         led::{GpioLed, PinState},
         sensors::{SensorReadings, Sensors},
     },
@@ -46,6 +49,7 @@ const MODEL: &str = "SenseCAP Solar Node P1";
 static HEAP: Heap = Heap::empty();
 
 bind_interrupts!(struct Irqs {
+    USBD => embassy_nrf::usb::InterruptHandler<peripherals::USBD>;
     SAADC => embassy_nrf::saadc::InterruptHandler;
     TWISPI1 => spim::InterruptHandler<peripherals::TWISPI1>;
 });
@@ -65,6 +69,9 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let p = embassy_nrf::init(config);
     interrupt::SAADC.set_priority(Priority::P3);
     interrupt::TWISPI1.set_priority(Priority::P3);
+    interrupt::USBD.set_priority(Priority::P3);
+    // Nothing here uses the GPS receiver, so keep its supply off.
+    let _gps_enable = Output::new(p.P1_05, Level::Low, OutputDrive::Standard);
 
     let mut nss = Output::new(p.P0_04, Level::High, OutputDrive::Standard);
     let mut reset = Output::new(p.P0_28, Level::Low, OutputDrive::Standard);
@@ -80,8 +87,28 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut storage = NrfStorage::new(Nvmc::new(p.NVMC));
     let mut watchdog = sleep::check_startup_voltage(&mut battery, &mut storage, p.WDT).await;
     // Leave storage read-only. Never mount for writing or reformat on this build.
-    let mut console = NoConsole;
     reset.set_high();
+
+    let mut usb_config = embassy_usb::Config::new(0x2886, 0x0059);
+    usb_config.manufacturer = Some("Seeed Studio");
+    usb_config.product = Some("MCRS SenseCAP Solar Node P1");
+    let serial = alloc::format!(
+        "{:08X}{:08X}",
+        embassy_nrf::pac::FICR.deviceid(1).read(),
+        embassy_nrf::pac::FICR.deviceid(0).read()
+    );
+    usb_config.serial_number = Some(&serial);
+    let vbus = SoftwareVbusDetect::new(false, false);
+    let mut usb_buffers = usb_console::UsbBuffers::new();
+    let (mut usb, mut console) = if AppConfig::load_console_enabled(&mut storage) {
+        usb_console::build_usb(
+            embassy_nrf::usb::Driver::new(p.USBD, Irqs, &vbus),
+            usb_config,
+            &mut usb_buffers,
+        )
+    } else {
+        (None, LocalConsole(None))
+    };
 
     let dio1 = Input::new(p.P0_03, Pull::Down);
     let busy = Input::new(p.P0_29, Pull::None);
@@ -160,14 +187,22 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let request = repeater
         .run(
             true,
-            embassy_futures::join::join3(
-                sd.run(),
+            embassy_futures::join::join4(
+                ble::drive(sd, &vbus),
                 ble::run(sd, &server, context),
                 ble::maintain(context),
+                async {
+                    if let Some(usb) = &mut usb {
+                        usb.run().await;
+                    }
+                },
             ),
             || watchdog.pet(),
         )
         .await;
+    if let Some(usb) = &mut usb {
+        usb.disable().await;
+    }
     battery.shutdown();
     let asleep = sleep::shutdown_radio(&mut radio).await;
     drop(radio);

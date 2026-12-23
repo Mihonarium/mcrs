@@ -41,11 +41,11 @@ def verify(path, store=False):
         if len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
     for irq, name in [(4, "TWISPI1"), (6, "GPIOTE"), (7, "SAADC"),
-                      (17, "RTC1"), (22, "EGU2_SWI2")]:
+                      (17, "RTC1"), (22, "EGU2_SWI2"), (39, "USBD")]:
         handler = vectors[16 + irq]
         check(handler & 1 and handler != symbols["DefaultHandler"]
               and handler == symbols.get(name), f"wrong IRQ {irq} for {name}")
-    print(f"Application ends at {end:#x} exclusive. Five IRQ vectors match.")
+    print(f"Application ends at {end:#x} exclusive. Six IRQ vectors match.")
 
 
 if __name__ == "__main__":

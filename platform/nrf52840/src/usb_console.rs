@@ -1,4 +1,5 @@
 //! A USB CDC packet endpoint presented as a terminal byte stream.
+#[cfg(not(feature = "ble"))]
 use embassy_nrf::pac::{CLOCK, clock::vals::HfclkstatSrc};
 use embassy_usb::{
     Builder, Config, UsbDevice,
@@ -28,6 +29,7 @@ impl<'d> UsbBuffers<'d> {
 }
 
 /// A CDC terminal with the same packet size and descriptors on each nRF board.
+#[cfg(not(feature = "ble"))]
 pub fn build_console<'d, D: Driver<'d>>(
     enabled: bool,
     driver: impl FnOnce() -> D,
@@ -44,8 +46,18 @@ pub fn build_console<'d, D: Driver<'d>>(
         core::hint::spin_loop();
     }
 
+    build_usb(driver(), config, buffers)
+}
+
+/// The same terminal for a caller that manages the USB clock itself, as it must
+/// while a SoftDevice owns POWER and CLOCK.
+pub fn build_usb<'d, D: Driver<'d>>(
+    driver: D,
+    config: Config<'d>,
+    buffers: &'d mut UsbBuffers<'d>,
+) -> (Option<UsbDevice<'d, D>>, LocalConsole<UsbConsole<'d, D>>) {
     let mut builder = Builder::new(
-        driver(),
+        driver,
         config,
         &mut buffers.config,
         &mut buffers.bos,
