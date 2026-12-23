@@ -5,6 +5,12 @@ edition = "2024"
 
 [features]
 companion = []
+subscriptions = []
+phone-gps = ["phone-admin"]
+phone-room = ["phone-admin"]
+phone-large = ["companion"]
+phone-journal = ["companion"]
+phone-service = ["phone-admin"]
 phone-admin = ["companion"]
 phone-radio = ["companion"]
 mqtt = ["dep:base64", "dep:sha1", "dep:embedded-tls", "dep:rand_core", "dep:time"]

@@ -10,8 +10,8 @@ def check(ok, message):
         raise SystemExit(message)
 
 
-def verify(path, store=False):
-    flash_end = 0xE5000 if store else 0xED000
+def verify(path, store=False, gps=False):
+    flash_end = 0xC4000 if store else 0xD4000
     elf = path.read_bytes()
     check(elf[:6] == b"\x7fELF\x01\x01", "expected little-endian ELF32")
     machine, _, entry, offset = struct.unpack_from("<HIII", elf, 18)
@@ -40,13 +40,16 @@ def verify(path, store=False):
         parts = line.split()
         if len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
-    for irq, name in [(4, "TWISPI1"), (6, "GPIOTE"), (7, "SAADC"),
-                      (17, "RTC1"), (22, "EGU2_SWI2"), (39, "USBD")]:
+    irqs = [(4, "TWISPI1"), (6, "GPIOTE"), (7, "SAADC"),
+                      (17, "RTC1"), (22, "EGU2_SWI2"), (39, "USBD")]
+    if gps:
+        irqs.append((2, "UARTE0"))
+    for irq, name in irqs:
         handler = vectors[16 + irq]
         check(handler & 1 and handler != symbols["DefaultHandler"]
               and handler == symbols.get(name), f"wrong IRQ {irq} for {name}")
-    print(f"Application ends at {end:#x} exclusive. Six IRQ vectors match.")
+    print(f"Application ends at {end:#x} exclusive. {len(irqs)} IRQ vectors match.")
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), "--store" in sys.argv[2:])
+    verify(Path(sys.argv[1]), "--store" in sys.argv[2:], "--gps" in sys.argv[2:])

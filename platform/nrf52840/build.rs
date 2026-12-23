@@ -21,6 +21,11 @@ fn main() {
     {
         panic!("ble-radio also requires explicitly enabling ble-admin");
     }
+    if env::var_os("CARGO_FEATURE_BLE_SERVICE").is_some() {
+        println!(
+            "cargo:warning=BENCH ONLY. Unlocked BLE service grants private key export, signing, reset and raw radio access."
+        );
+    }
     // Put `memory.x` in our output directory and ensure it's
     // on the linker search path.
     let out = &PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -36,9 +41,16 @@ fn main() {
     // `memory.x` is changed.
     println!("cargo:rerun-if-changed=memory.x");
 
-    if env::var_os("CARGO_FEATURE_BLE_STORE").is_some() {
-        println!("cargo:rustc-link-arg-bin=mcrs-solar-p1-ble=--defsym=__phone_store=0xE5000");
+    let store = env::var_os("CARGO_FEATURE_BLE_STORE").is_some();
+    if (store
+        || env::var_os("CARGO_FEATURE_BLE_ROOM").is_some()
+        || env::var_os("CARGO_FEATURE_BLE_SERVICE").is_some())
+        && env::var_os("CARGO_FEATURE_BLE_LARGE").is_some()
+    {
+        panic!("ble-large is a RAM-only profile");
     }
+    let end = if store { "0xC4000" } else { "0xD4000" };
+    println!("cargo:rustc-link-arg-bin=mcrs-solar-p1-ble=--defsym=__phone_store={end}");
     // RAK4631 and T096 ship S140 6.1.1.
     println!("cargo:rustc-link-arg-bin=mcrs-rak4631=--defsym=__application_origin=0x26000");
     println!("cargo:rustc-link-arg-bin=mcrs-heltec-t096=--defsym=__application_origin=0x26000");

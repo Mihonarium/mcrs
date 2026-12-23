@@ -15,8 +15,8 @@ use mcrs_repeater::app::{
 use nrf_softdevice::{Flash, Softdevice};
 
 type Context = AppContext<mcrs_nrf::NrfPlatform, mcrs_nrf::NrfStorage>;
-const BANK: [u32; 2] = [0xE5000, 0xE9000];
-const _: () = assert!(BANK[0] + SIZE as u32 == BANK[1] && BANK[1] + SIZE as u32 == 0xED000);
+const BANK: [u32; 2] = [0xC4000, 0xCC000];
+const _: () = assert!(BANK[0] + SIZE as u32 == BANK[1] && BANK[1] + SIZE as u32 == 0xD4000);
 fn bond() -> Vec<u8> {
     let mut data = Vec::new();
     if let Some((id, key)) = critical_section::with(|cs| BOND.borrow(cs).get()) {
@@ -71,6 +71,7 @@ pub fn init(
         ctx.phone.replace(Some(app));
         return true;
     }
+    app.journal_enabled();
     let previous = banks.newest.map(|_| fingerprint(&buf));
     drop(buf);
     let important = app.important(&bond());

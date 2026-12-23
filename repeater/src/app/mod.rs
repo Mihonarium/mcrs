@@ -22,6 +22,8 @@ mod protocol_log;
 pub mod radio_metrics;
 pub mod regions;
 mod remote;
+#[cfg(feature = "subscriptions")]
+mod subscriptions;
 pub mod telnet;
 pub(crate) mod ui;
 
@@ -133,6 +135,8 @@ pub struct AppContext<P, S> {
     storage: AppMutex<S>,
     memory: crate::memory::MemoryProfile,
     neighbours: AppMutex<neighbours::NeighbourTable>,
+    #[cfg(feature = "subscriptions")]
+    subscriptions: RefCell<Vec<subscriptions::Subscription>>,
     remote_logins: AppMutex<remote::RemoteLoginTable>,
     inbound: Channel<CriticalSectionRawMutex, RxEvent, INBOUND_QUEUE_CAPACITY>,
     outbound: SortedOutboundChannel,
@@ -185,6 +189,8 @@ impl<P: Platform, S: Storage> AppContext<P, S> {
             storage: Mutex::new(storage),
             memory,
             neighbours: Mutex::new(neighbours::NeighbourTable::new(memory.max_neighbours)),
+            #[cfg(feature = "subscriptions")]
+            subscriptions: RefCell::new(Vec::new()),
             remote_logins: Mutex::new(remote::RemoteLoginTable::new()),
             inbound: Channel::new(),
             outbound: SortedOutboundChannel::new(memory.outbound_queue_len),
@@ -1154,6 +1160,12 @@ where
     let duty_cycle_percent = context
         .with_config(|config| config.duty_cycle_percent())
         .await;
+    #[cfg(feature = "companion")]
+    let duty_cycle_percent = context
+        .phone
+        .borrow()
+        .as_ref()
+        .map_or(duty_cycle_percent, |a| a.duty_limit(duty_cycle_percent));
     let mut airtime_budget = AirtimeBudget::new(context.platform.now_millis(), duty_cycle_percent);
     let mut noise_floor = radio_metrics::NoiseFloor::new(context.platform.now_millis());
 
@@ -1312,11 +1324,15 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
                 .roof
                 .receive(&protocol_packet, event.rssi, event.snr_quarters);
             #[cfg(feature = "companion")]
-            let consumed = context
-                .phone
-                .borrow_mut()
-                .as_mut()
-                .is_some_and(|app| app.receive(context, &protocol_packet, event.snr_quarters));
+            let consumed = context.phone.borrow_mut().as_mut().is_some_and(|app| {
+                app.monitor(
+                    &event.payload,
+                    &protocol_packet,
+                    event.snr_quarters,
+                    event.rssi as i16,
+                );
+                app.receive(context, &protocol_packet, event.snr_quarters)
+            });
             let region = context.packet_region_label(&protocol_packet).await;
             protocol_log::log_packet(&protocol_packet, region.as_deref());
             let node_hash = context.node_hash().await;
@@ -1331,7 +1347,7 @@ async fn handle_rx_event<P: Platform, S: Storage>(context: &AppContext<P, S>, ev
             // A companion CLI response must never be interpreted as a second
             // instruction to the local repeater when both peers are logged in.
             #[cfg(feature = "companion")]
-            let chat = consumed && matches!(protocol_packet.payload, Payload::TextMessage(_));
+            let chat = consumed;
             #[cfg(not(feature = "companion"))]
             let chat = false;
             if !chat
@@ -1396,6 +1412,12 @@ where
         .with_config(|config| (config.duty_cycle_percent(), config.repeat_enabled()))
         .await;
     let now_ms = context.platform.now_millis();
+    #[cfg(feature = "companion")]
+    let duty_cycle_percent = context
+        .phone
+        .borrow()
+        .as_ref()
+        .map_or(duty_cycle_percent, |a| a.duty_limit(duty_cycle_percent));
     let next = context.outbound.select(now_ms)?;
     let stock = context.control.mode.get().stock_timing();
     if now_ms >= next.expires_at_ms || (next.is_forward && !repeat_enabled) {
@@ -1612,6 +1634,12 @@ where
         .with_config(|config| config.duty_cycle_percent())
         .await;
     let now_ms = context.platform.now_millis();
+    #[cfg(feature = "companion")]
+    let duty_cycle_percent = context
+        .phone
+        .borrow()
+        .as_ref()
+        .map_or(duty_cycle_percent, |a| a.duty_limit(duty_cycle_percent));
     let next = context.outbound.next_after_reset(now_ms);
     let budget_ready_ms = match next {
         Some(_) if duty_cycle_percent >= 100 => Some(now_ms),
@@ -1702,7 +1730,15 @@ async fn apply_repeater_rules<P: Platform, S: Storage>(
 ) {
     match prepare_forward(context, packet, snr_quarters, node_hash).await {
         ForwardDecision::Forward { packet, signature } => {
-            queue_repeater_packet(context, packet, signature, node_hash, "forward").await;
+            queue_repeater_packet(
+                context,
+                packet,
+                signature,
+                node_hash,
+                snr_quarters,
+                "forward",
+            )
+            .await;
         }
         ForwardDecision::Ack {
             packet,
@@ -1736,7 +1772,15 @@ async fn apply_repeater_rules<P: Platform, S: Storage>(
             }
         }
         ForwardDecision::Capture { packet, signature } => {
-            queue_repeater_packet(context, packet, signature, node_hash, "capture").await;
+            queue_repeater_packet(
+                context,
+                packet,
+                signature,
+                node_hash,
+                snr_quarters,
+                "capture",
+            )
+            .await;
         }
         ForwardDecision::Drop(reason) => {
             info!("Protocol repeater: drop: {}", reason);
@@ -1750,6 +1794,7 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
     packet: Packet,
     signature: [u8; 8],
     node_hash: &[u8],
+    _snr: i16,
     action: &'static str,
 ) {
     let Ok(encoded) = packet.encode() else {
@@ -1838,6 +1883,18 @@ async fn queue_repeater_packet<P: Platform, S: Storage>(
         } else {
             forwarding_delay_ms(signature, node_hash, airtime_ms)
         }
+    };
+    #[cfg(feature = "companion")]
+    let delay_ms = if packet.route_type.is_flood() {
+        delay_ms.saturating_add(
+            context
+                .phone
+                .borrow()
+                .as_ref()
+                .map_or(0, |a| a.flood_hold(_snr, encoded_len)),
+        )
+    } else {
+        delay_ms
     };
     match context.enqueue_forward(encoded, delay_ms, signature, class) {
         Ok(true) => {}

@@ -1,6 +1,17 @@
-//! MeshCore messaging companion. No shell or identity export.
+//! MeshCore messaging companion. Identity export requires unlocked bench service.
+#[cfg(feature = "phone-gps")]
+#[path = "phone_gps.rs"]
+mod gps;
+#[path = "phone_options.rs"]
+mod options;
 #[path = "phone_requests.rs"]
 mod requests;
+#[cfg(feature = "phone-room")]
+#[path = "phone_room.rs"]
+mod room;
+#[cfg(feature = "phone-service")]
+#[path = "phone_service.rs"]
+mod service;
 #[path = "phone_store.rs"]
 pub mod store;
 use super::{AppContext, Platform, Storage, crypto};
@@ -81,9 +92,21 @@ use mcrs_protocol::{
     Packet, Path, PathPlaintext, Payload, PayloadKind, RoutePath, RouteType, SeenPacketCache,
 };
 
-const CHANNELS: usize = 8;
-const CONTACTS: usize = 40;
-const INBOX: usize = 24;
+const CHANNELS: usize = 40;
+const CONTACTS: usize = if cfg!(feature = "phone-large") {
+    350
+} else if cfg!(feature = "phone-room") {
+    64
+} else {
+    80
+};
+const INBOX: usize = if cfg!(feature = "phone-large") {
+    256
+} else if cfg!(feature = "phone-room") {
+    64
+} else {
+    80
+};
 type Key = [u8; 32];
 type Reply = Result<Vec<u8>, u8>;
 const UNKNOWN: u8 = 2;
@@ -144,6 +167,16 @@ struct Expected {
 }
 
 pub struct Companion {
+    #[cfg(feature = "phone-room")]
+    room: Option<room::Room>,
+    #[cfg(feature = "phone-service")]
+    signing: Option<Vec<u8>>,
+    #[cfg(feature = "phone-service")]
+    boot_name: String,
+    #[cfg(feature = "phone-service")]
+    boot_mode: u8,
+    #[cfg(feature = "phone-service")]
+    boot_id: Identity,
     #[cfg(feature = "phone-radio")]
     pub(super) retune: Option<super::config::RadioConfig>,
     #[cfg(feature = "phone-radio")]
@@ -163,7 +196,8 @@ pub struct Companion {
     path_mode: u8,
     info: Vec<u8>,
     v3: bool,
-    channels: [Channel; CHANNELS],
+    channels: Vec<Channel>,
+    options: options::Options,
     contacts: Vec<Contact>,
     inbox: VecDeque<Vec<u8>>,
     pushes: VecDeque<Vec<u8>>,
@@ -218,7 +252,7 @@ impl Companion {
         info.extend(r.bandwidth.hz().to_le_bytes());
         info.extend([r.spreading_factor.factor(), r.coding_rate.denominator()]);
         info.extend(name.as_bytes());
-        let mut channels = core::array::from_fn(|_| Channel::default());
+        let mut channels: Vec<Channel> = (0..CHANNELS).map(|_| Channel::default()).collect();
         channels[0] = Channel {
             name: "Public".into(),
             key: PUBLIC,
@@ -226,6 +260,14 @@ impl Companion {
         Self {
             #[cfg(feature = "phone-radio")]
             retune: None,
+            #[cfg(feature = "phone-service")]
+            signing: None,
+            #[cfg(feature = "phone-service")]
+            boot_name: name.clone(),
+            #[cfg(feature = "phone-service")]
+            boot_mode: path_mode,
+            #[cfg(feature = "phone-service")]
+            boot_id: id,
             #[cfg(feature = "phone-radio")]
             tuning: false,
             #[cfg(feature = "phone-radio")]
@@ -244,8 +286,14 @@ impl Companion {
             info,
             v3: false,
             channels,
-            contacts: Vec::new(),
-            inbox: VecDeque::new(),
+            #[cfg(feature = "phone-room")]
+            room: None,
+            options: options::Options {
+                factor: 1000,
+                ..Default::default()
+            },
+            contacts: Vec::with_capacity(CONTACTS),
+            inbox: VecDeque::with_capacity(INBOX),
             pushes: VecDeque::new(),
             expected: VecDeque::new(),
             seen: SeenPacketCache::new_with_capacity(600000, 96),
@@ -302,7 +350,30 @@ impl Companion {
     pub fn path_mode(&self) -> u8 {
         self.path_mode
     }
+    // The operator's duty-cycle ceiling always wins. Round down to whole percent.
+    pub(super) fn duty_limit(&self, configured: u8) -> u8 {
+        configured.min((100000 / (1000 + self.options.factor)) as u8)
+    }
+    // Delay only flood forwarding, so local inbox and admin traffic stay responsive.
+    pub(super) fn flood_hold(&self, snr: i16, len: usize) -> u32 {
+        let sf = self.radio.spreading_factor.factor();
+        let score = if sf < 7 {
+            0.0
+        } else {
+            ((snr as f32 * 0.25 + 2.5 * (sf - 4) as f32) * 0.1 * (1.0 - len as f32 / 256.0))
+                .clamp(0.0, 1.0)
+        };
+        let delay = options::rx_hold(self.options.rx, score, self.radio.packet_airtime_ms(len));
+        if delay < 50 { 0 } else { delay.min(32000) }
+    }
     pub fn clear_privileged_replies(&mut self) {
+        #[cfg(feature = "phone-service")]
+        {
+            self.signing = None;
+        }
+        for session in &mut self.sessions {
+            session.telemetry = None
+        }
         self.pending.retain(|p| !matches!(p.kind, 2 | 26 | 50 | 57));
         self.pushes
             .retain(|msg| !matches!(msg.first(), Some(0x85 | 0x86 | 0x8c)));
@@ -344,9 +415,7 @@ impl Companion {
             return Err(INVALID);
         }
         let idx = self.contact(&key);
-        if idx.is_none() && self.contacts.len() == CONTACTS {
-            return Err(FULL);
-        }
+
         if self
             .contacts
             .iter()
@@ -358,6 +427,33 @@ impl Companion {
             .id
             .shared_secret_with_ed25519_public(&key)
             .ok_or(INVALID)?;
+        if idx.is_none() && self.contacts.len() == CONTACTS {
+            let Some(i) = self
+                .evictable()
+                .filter(|_| advert.is_some() && self.auto[0] & 1 != 0 && self.sync.is_none())
+            else {
+                self.push(vec![0x90]);
+                return Err(FULL);
+            };
+            let old = self.contacts.remove(i);
+            let mut deleted = vec![0x8f];
+            deleted.extend(old.key());
+            self.push(deleted)
+        }
+        if cfg!(feature = "phone-large")
+            && advert.is_some()
+            && self.contacts.iter().filter(|c| c.advert.is_some()).count() >= 8
+        {
+            if let Some(old) = self
+                .contacts
+                .iter_mut()
+                .filter(|c| c.advert.is_some())
+                .min_by_key(|c| stamp(&c.record[144..]))
+            {
+                old.advert = None;
+                old.last_path = None;
+            }
+        }
         record[144..].copy_from_slice(&now.to_le_bytes());
         let mut c = Contact {
             record,
@@ -413,7 +509,7 @@ impl Companion {
         let app = AdvertAppData {
             node_type: AdvertNodeType::Chat,
             name: Some(self.name.clone()),
-            location: None,
+            location: self.location(),
             feature1: None,
             feature2: None,
         };
@@ -455,7 +551,7 @@ impl Companion {
         let path = c.path();
         let flood = path.is_none();
         let hops = path.as_ref().map_or(0, Path::hop_count) as u32;
-        let packet = wire(payload, path, self.path_mode).ok_or(INVALID)?;
+        let packet = self.scoped(wire(payload, path, self.path_mode).ok_or(INVALID)?)?;
         let now = ctx.platform.now_millis();
         self.expected
             .retain(|e| now.saturating_sub(e.start) < 120000);
@@ -511,6 +607,10 @@ impl Companion {
         p: &Packet,
         snr: i16,
     ) -> bool {
+        #[cfg(feature = "phone-room")]
+        if self.room_rx(ctx, p) {
+            return true;
+        }
         let mut consumed = false;
         self.handle_packet(ctx, p, snr, &mut consumed);
         consumed
@@ -529,7 +629,8 @@ impl Companion {
             return;
         }
         let Some(path) = p.normal_path() else { return };
-        let flood = p.route_type == RouteType::Flood;
+        let flood = p.route_type == RouteType::Flood
+            || (p.route_type == RouteType::TransportFlood && self.accepts_scope(p));
         if !flood && (p.route_type != RouteType::Direct || path.hop_count() != 0) {
             return;
         }
@@ -579,7 +680,7 @@ impl Companion {
                         incoming(&ch.key, idx as u8, &data, snr, path_byte, true)
                     };
                     if let Some(msg) = msg {
-                        self.inbox.push_back(msg);
+                        self.inbox.push_back(msg.into_boxed_slice().into_vec());
                         self.seen.touch(sig, now);
                         break;
                     }
@@ -587,7 +688,7 @@ impl Companion {
                 return;
             }
             Payload::Advert(a) => {
-                // Manual by default. Untrusted adverts can never evict a contact.
+                // Manual by default. Optional eviction happens after verification.
                 let existing = self.contact(&a.public_key);
                 if a.public_key == *self.id.public_key() {
                     return;
@@ -604,7 +705,6 @@ impl Companion {
                         || !(1..=4).contains(&t)
                         || self.auto[0] & (1 << t) == 0
                         || (self.auto[1] != 0 && path.hop_count() > self.auto[1] as usize)
-                        || self.contacts.len() >= CONTACTS
                     {
                         return;
                     }
@@ -642,6 +742,8 @@ impl Companion {
                     self.keepalive_ack(&a.ack_hash, now) || self.confirm(&a.ack_hash, None, now);
                 return;
             }
+            #[cfg(feature = "phone-admin")]
+            Payload::Request(d) if self.info[46] & 3 != 0 => d,
             Payload::TextMessage(d) | Payload::Path(d) | Payload::Response(d) => d,
             _ => return,
         };
@@ -660,6 +762,18 @@ impl Companion {
         let Some(body) = crypto::decrypt_payload(&c.secret, &d.ciphertext) else {
             return;
         };
+        #[cfg(feature = "phone-admin")]
+        if matches!(p.payload, Payload::Request(_)) {
+            let sig = digest::<8>(&[b"telemetry", &peer, &body]);
+            if !self.seen.contains(sig, now)
+                && let Some(bytes) = self.telemetry_reply(ctx, c, &body, flood, path)
+                && ctx.enqueue_outbound_after(bytes, 200).is_ok()
+            {
+                self.seen.touch(sig, now);
+                *consumed = true
+            }
+            return;
+        }
         if matches!(p.payload, Payload::Response(_)) {
             *consumed = self.response(peer, &body, None, now);
             return;
@@ -722,7 +836,7 @@ impl Companion {
             frame.extend([path_byte, kind]);
             frame.extend(&body[..4]);
             frame.extend(&body[5..end]);
-            self.inbox.push_back(frame);
+            self.inbox.push_back(frame.into_boxed_slice().into_vec());
             self.seen.touch(sig, now)
         }
         if kind == 1 {
@@ -775,9 +889,23 @@ impl Companion {
         if kind == 2 {
             self.contacts[i].since = self.contacts[i].since.max(stamp(&body[..4]));
         }
-        if let Some(packet) = packet
-            && ctx.enqueue_outbound_after(packet, 200).is_ok()
+        if let Some(packet) = packet.and_then(|b| self.scoped(b).ok())
+            && ctx.enqueue_outbound_after(packet.clone(), 200).is_ok()
         {
+            if self.info[44] > 0
+                && !flood
+                && let Ok(mut extra) = Packet::decode(&packet)
+                && let Payload::Ack(a) = extra.payload
+            {
+                extra.payload = Payload::Multipart(mcrs_protocol::MultipartPayload {
+                    remaining: 1,
+                    sub_type: PayloadKind::Ack,
+                    sub_payload: a.ack_hash,
+                });
+                if let Ok(bytes) = extra.encode() {
+                    let _ = ctx.enqueue_outbound_after(bytes, 500);
+                }
+            }
             if self.last_ack.len() >= 16 {
                 self.last_ack.pop_front();
             }
@@ -860,6 +988,9 @@ impl Companion {
         }
         false
     }
+    pub fn log_frame(&mut self) -> Option<Vec<u8>> {
+        self.options.monitor.take()
+    }
     fn dispatch<P: Platform, S: Storage>(
         &mut self,
         ctx: &AppContext<P, S>,
@@ -868,6 +999,10 @@ impl Companion {
     ) -> Reply {
         let now = ctx.platform.now_seconds();
         let reply = match cmd {
+            #[cfg(feature = "phone-service")]
+            [23 | 24 | 25 | 33 | 34 | 35 | 51 | 55 | 65, ..] => {
+                return self.service(ctx, cmd, limit);
+            }
             [22, version, ..] => {
                 self.v3 = *version >= 3;
                 let mut d = vec![13, 8, (CONTACTS / 2) as u8, CHANNELS as u8];
@@ -880,6 +1015,7 @@ impl Companion {
             }
             [1, ..] if cmd.len() >= 8 => {
                 self.sync = None;
+                self.options.live = true;
                 self.info.clone()
             }
             [2, 0, ..] if cmd.len() >= 14 => return self.send_dm(ctx, cmd),
@@ -919,7 +1055,7 @@ impl Companion {
                 let mut p = outgoing(&ch.key, &self.name, &rest[..4], &rest[4..]).ok_or(INVALID)?;
                 p[1] = self.path_mode << 6;
                 let sig = digest::<8>(&[&p[2..]]);
-                ctx.enqueue_outbound(p).map_err(|_| FULL)?;
+                ctx.enqueue_outbound(self.scoped(p)?).map_err(|_| FULL)?;
                 self.seen.touch(sig, ctx.platform.now_millis());
                 vec![0]
             }
@@ -941,7 +1077,7 @@ impl Companion {
             }
             [7] | [7, 0 | 1] => {
                 let adv = self.advert(now, cmd.get(1) == Some(&1)).ok_or(INVALID)?;
-                ctx.enqueue_outbound(adv).map_err(|_| FULL)?;
+                ctx.enqueue_outbound(self.scoped(adv)?).map_err(|_| FULL)?;
                 vec![0]
             }
             [8, bytes @ ..] if (1..=31).contains(&bytes.len()) => {
@@ -1013,6 +1149,13 @@ impl Companion {
             [20] => {
                 let mut d = vec![12];
                 d.extend(ctx.status().battery_millivolts.unwrap_or(0).to_le_bytes());
+                let used = if self.options.journal {
+                    self.stored_bytes().div_ceil(1024) as u32
+                } else {
+                    0
+                };
+                d.extend(used.to_le_bytes());
+                d.extend(if self.options.journal { 32u32 } else { 0 }.to_le_bytes());
                 d
             }
             [31, i] => {
@@ -1074,10 +1217,14 @@ impl Companion {
                     self.path_mode,
                 )
                 .ok_or(INVALID)?;
-                ctx.enqueue_outbound(packet).map_err(|_| FULL)?;
+                ctx.enqueue_outbound(self.scoped(packet)?)
+                    .map_err(|_| FULL)?;
                 self.seen.touch(sig, ctx.platform.now_millis());
                 vec![0]
             }
+            #[cfg(feature = "phone-gps")]
+            [40] | [41, ..] => return self.gps_setting(cmd),
+            #[cfg(not(feature = "phone-gps"))]
             [40] => vec![21],
             [56, t] => return self.stats(ctx.status(), *t),
             [42, _, key @ ..] if key.len() == 32 => self
@@ -1085,17 +1232,28 @@ impl Companion {
                 .and_then(|i| self.contacts[i].last_path.clone())
                 .ok_or(UNKNOWN)?,
             [38, manual, tail @ ..]
-                if *manual <= 1 && tail.len() <= 3 && tail.iter().all(|b| *b == 0) =>
+                if *manual <= 1
+                    && tail.len() <= 3
+                    && tail.first().is_none_or(|v| {
+                        *v == 0
+                            || (cfg!(feature = "phone-admin")
+                                && *v < 64
+                                && (0..3).all(|i| (*v >> (2 * i)) & 3 != 3))
+                    })
+                    && tail.iter().skip(1).all(|v| *v <= 1) =>
             {
                 self.info[47] = *manual;
+                for (i, value) in tail.iter().enumerate() {
+                    self.info[46 - i] = *value;
+                }
                 vec![0]
             }
-            [58, mask, rest @ ..] if mask & !30 == 0 && rest.len() <= 1 => {
+            [58, mask, rest @ ..] if mask & !31 == 0 && rest.len() <= 1 => {
                 self.auto = [*mask, rest.first().copied().unwrap_or(self.auto[1]).min(64)];
                 vec![0]
             }
             [59] => vec![25, self.auto[0], self.auto[1]],
-            [64] => vec![28],
+            [14 | 21 | 43 | 54 | 60 | 63 | 64, ..] => return self.settings(cmd),
             [61, 0, mode] if *mode <= 2 => {
                 self.path_mode = *mode;
                 vec![0]
@@ -1144,7 +1302,13 @@ impl Companion {
         // Stock repeaters may treat ordinary text as legacy command input.
         // Remember login destinations for the entire boot, even after logout.
         let restricted = match cmd {
-            [11 | 12 | 26 | 50 | 57 | 66, ..] | [2, 1 | 3, ..] => true,
+            [38, _, mode, ..] if *mode != 0 => true,
+            [
+                11 | 12 | 19 | 21 | 23 | 24 | 25 | 26 | 33 | 34 | 35 | 37 | 41 | 50 | 51 | 55 | 57
+                | 65 | 66,
+                ..,
+            ]
+            | [2, 1 | 3, ..] => true,
             [2, 0, ..] if cmd.len() >= 13 => {
                 self.managed.iter().any(|k| k[..6] == cmd[7..13])
                     || self
@@ -1323,6 +1487,174 @@ mod tests {
         assert_eq!(banks.newest, Some((2, 0)));
         banks.inspect(1, &vec![1; store::SIZE]);
         assert!(banks.blocked);
+    }
+    #[cfg(feature = "phone-room")]
+    #[test]
+    fn room_members_catch_up_after_server_restart() {
+        let (rs, mut srv) = pair(1);
+        let (ca, mut a) = pair(2);
+        let (cb, mut b) = pair(3);
+        assert!(srv.enable_room([9; 32], digest(&[b"test"])));
+        assert_eq!(srv.room_command(&rs, "room advert"), "OK");
+        let adv = take(&rs);
+        a.import(&adv, 100).unwrap();
+        b.import(&adv, 100).unwrap();
+        let key = *srv.room.as_ref().unwrap().id.public_key();
+        let mut login = vec![26];
+        login.extend(key);
+        login.extend(b"test");
+        a.dispatch(&ca, &login, 244).unwrap();
+        assert!(srv.receive(&rs, &take(&ca), 12));
+        a.receive(&ca, &take(&rs), 12);
+        let mut dm = vec![2, 0, 0, 101, 0, 0, 0];
+        dm.extend(&key[..6]);
+        dm.extend(b"hello");
+        a.dispatch(&ca, &dm, 244).unwrap();
+        assert!(srv.receive(&rs, &take(&ca), 12));
+        let _ack = take(&rs);
+        let image = srv.snapshot(1, &[]).unwrap();
+        let (rs, mut server) = pair(1);
+        assert!(server.enable_room([9; 32], digest(&[b"test"])));
+        server.restore(&image).unwrap();
+        b.dispatch(&cb, &login, 244).unwrap();
+        assert!(server.receive(&rs, &take(&cb), 12));
+        b.receive(&cb, &take(&rs), 12);
+        for now in [8000, 16000] {
+            let packet = server.room.as_mut().unwrap().next_push(now).unwrap();
+            assert!(b.receive(&cb, &Packet::decode(&packet).unwrap(), 12));
+            assert_eq!(b.inbox.len(), 1);
+            assert!(b.inbox[0].ends_with(b"hello"));
+            let ack = take(&cb);
+            if now == 16000 {
+                assert!(server.receive(&rs, &ack, 12))
+            }
+        }
+        assert!(server.room.as_mut().unwrap().next_push(30000).is_none());
+    }
+    #[test]
+    fn capacity_and_permissions() {
+        let (ctx, mut a) = pair(1);
+        let caps = a.dispatch(&ctx, &[22, 3], 244).unwrap();
+        assert_eq!(&caps[2..4], &[(CONTACTS / 2) as u8, 40]);
+        assert!(a.command(&ctx, &[23], 244, |r| r == [1, 4]));
+        let (_, b) = pair(2);
+        add(&mut a, &b);
+        let mut rec = a.contacts[0].record;
+        for i in 1..CONTACTS {
+            let mut seed = [0xaa; 32];
+            seed[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            let id = Identity::from_private_key(super::super::identity::PrivateKey::Seed(seed));
+            rec[1..33].copy_from_slice(id.public_key());
+            a.put(&rec, 123, None).unwrap();
+        }
+        let mut m = vec![1; 180];
+        m[0] = 16;
+        m[11] = 0;
+        m[4..10].copy_from_slice(&rec[1..7]);
+        a.inbox.resize(INBOX, m);
+        #[cfg(not(feature = "phone-large"))]
+        {
+            #[cfg(feature = "phone-room")]
+            {
+                assert!(a.enable_room([9; 32], digest(&[b"test"])));
+                for i in 1..=32 {
+                    a.room
+                        .as_mut()
+                        .unwrap()
+                        .posts
+                        .add([1; 32], &"X".repeat(151), i, 0);
+                }
+            }
+            let snap = a.snapshot(1, &[42; 27]).unwrap();
+            let (_, mut blank) = pair(1);
+            #[cfg(feature = "phone-room")]
+            assert!(blank.enable_room([9; 32], digest(&[b"test"])));
+            blank.restore(&snap).unwrap();
+            assert_eq!(blank.inbox, a.inbox);
+            assert_eq!(blank.contacts.len(), CONTACTS);
+        }
+        #[cfg(feature = "phone-large")]
+        assert!(a.snapshot(1, &[]).is_none());
+    }
+    #[cfg(feature = "phone-admin")]
+    #[test]
+    fn telemetry_opt_in_and_discovery_mask() {
+        let (ca, mut a) = pair(1);
+        let (cb, mut b) = pair(2);
+        add(&mut a, &b);
+        add(&mut b, &a);
+        cb.set_battery_millivolts(Some(4050));
+        let mut req = vec![52, 0];
+        req.extend(b.id.public_key());
+        a.dispatch(&ca, &req, 244).unwrap();
+        let query = take(&ca);
+        assert!(!b.receive(&cb, &query, 1));
+        assert!(b.command(&cb, &[38, 1, 10], 244, |r| r == [1, 4]));
+        b.coordinates(45000000, 23000000).unwrap();
+        b.dispatch(&cb, &[38, 1, 5], 244).unwrap();
+        assert!(!b.receive(&cb, &query, 1));
+        b.contacts[0].record[34] = 6;
+        assert!(b.receive(&cb, &query, 1));
+        assert!(!b.receive(&cb, &query, 1));
+        let response = take(&cb);
+        assert!(a.receive(&ca, &response, 1));
+        assert!(a.pushes.iter().any(|p| p.first() == Some(&0x8d)));
+        assert!(a.contacts[0].path().is_some());
+    }
+    #[test]
+    fn scoped_flood_and_timing_settings() {
+        let (ctx, mut a) = pair(1);
+        let mut set = vec![63];
+        set.extend(b"rescue");
+        set.resize(32, 0);
+        set.extend([77; 16]);
+        a.dispatch(&ctx, &set, 244).unwrap();
+        let wire = a.advert(111, true).unwrap();
+        let flooded = Packet::decode(&a.scoped(wire.clone()).unwrap()).unwrap();
+        assert!(a.accepts_scope(&flooded));
+        a.dispatch(&ctx, &[54, 1], 244).unwrap();
+        assert!(!a.accepts_scope(&flooded));
+        assert_eq!(a.scoped(wire.clone()).unwrap(), wire);
+        a.disconnect();
+        assert!(a.accepts_scope(&flooded));
+        let mut timing = vec![21];
+        timing.extend(10000u32.to_le_bytes());
+        timing.extend(3000u32.to_le_bytes());
+        assert!(a.command(&ctx, &timing, 244, |r| r == [1, 4]));
+        a.dispatch(&ctx, &timing, 244).unwrap();
+        assert_eq!(a.duty_limit(100), 25);
+        assert_eq!(a.duty_limit(10), 10);
+        assert!(a.flood_hold(-100, 100) > a.flood_hold(40, 100));
+        let image = a.snapshot(1, &[]).unwrap();
+        let (_, mut restored) = pair(1);
+        restored.restore(&image).unwrap();
+        assert!(restored.accepts_scope(&flooded));
+        assert_eq!(restored.duty_limit(100), 25);
+    }
+    #[cfg(all(feature = "phone-service", not(feature = "phone-journal")))]
+    #[test]
+    fn bench_sign_reset_and_import() {
+        let (ctx, mut a) = pair(1);
+        let (_, b) = pair(2);
+        let mut import = vec![24];
+        import.extend(b.id.service_key());
+        assert!(a.command(&ctx, &import, 244, |r| r == [1, 4]));
+        let boot = *a.id.public_key();
+        a.dispatch(&ctx, &import, 244).unwrap();
+        assert_eq!(a.id.public_key(), b.id.public_key());
+        a.dispatch(&ctx, &[33], 244).unwrap();
+        a.dispatch(&ctx, &[34, 5, 6], 244).unwrap();
+        assert_eq!(
+            &a.dispatch(&ctx, &[35], 244).unwrap()[1..],
+            &b.id.sign(&[5, 6])
+        );
+        a.dispatch(&ctx, &[33], 244).unwrap();
+        a.clear_privileged_replies();
+        assert!(a.dispatch(&ctx, &[35], 244).is_err());
+        a.dispatch(&ctx, b"\x33reset", 244).unwrap();
+        assert_eq!(*a.id.public_key(), boot);
+        a.journal_enabled();
+        assert!(a.dispatch(&ctx, &import, 244).is_err());
     }
     #[test]
     fn oversized_hint_does_not_block_commands() {

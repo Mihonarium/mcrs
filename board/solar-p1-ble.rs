@@ -38,6 +38,11 @@ use panic_probe as _;
 
 #[path = "../platform/nrf52840/src/ble.rs"]
 mod ble;
+#[cfg(feature = "ble-gps")]
+#[path = "../platform/nrf52840/src/phone_gps.rs"]
+mod gps;
+#[cfg(feature = "ble-gps")]
+bind_interrupts!(struct GpsIrqs { UARTE0 => embassy_nrf::uarte::InterruptHandler<peripherals::UARTE0>; });
 struct NoTemp;
 impl Sensors for NoTemp {
     async fn sample(&mut self, _: &mut SensorReadings) {}
@@ -70,7 +75,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     interrupt::SAADC.set_priority(Priority::P3);
     interrupt::TWISPI1.set_priority(Priority::P3);
     interrupt::USBD.set_priority(Priority::P3);
-    // Nothing here uses the GPS receiver, so keep its supply off.
+    // Keep GPS off unless enabled explicitly in a GPS-capable build.
     let _gps_enable = Output::new(p.P1_05, Level::Low, OutputDrive::Standard);
 
     let mut nss = Output::new(p.P0_04, Level::High, OutputDrive::Standard);
@@ -173,24 +178,49 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             embassy_time::Timer::after_secs(1).await;
         }
     }
-    let app = mcrs_repeater::app::companion::Companion::new(context).await;
+    let fresh = || async {
+        let app = mcrs_repeater::app::companion::Companion::new(context).await;
+        #[cfg(feature = "ble-room")]
+        let app = {
+            use mcrs_repeater::app::phone_admin::verifier;
+            const SEED: [u8; 32] = verifier(env!("MCRS_ROOM_SEED"));
+            const PASSWORD: [u8; 32] = verifier(env!("MCRS_ROOM_PASSWORD_SHA256"));
+            let mut app = app;
+            if !app.enable_room(SEED, PASSWORD) {
+                defmt::warn!("Invalid room configuration. Room disabled.");
+            }
+            app
+        };
+        app
+    };
+    let app = fresh().await;
     #[cfg(feature = "ble-store")]
     if !ble::flash::init(sd, context, app, _spawner) {
         // A failed restore may have partially populated the unpublished object.
         defmt::warn!("Phone journal restore failed. Running without persistence.");
-        context.phone.replace(Some(
-            mcrs_repeater::app::companion::Companion::new(context).await,
-        ));
+        context.phone.replace(Some(fresh().await));
     }
     #[cfg(not(feature = "ble-store"))]
     context.phone.replace(Some(app));
+    #[cfg(feature = "ble-gps")]
+    let background = {
+        use embassy_nrf::uarte::{Baudrate, Config, UarteRx};
+        interrupt::UARTE0.set_priority(Priority::P3);
+        let mut cfg = Config::default();
+        cfg.baudrate = Baudrate::Baud9600;
+        let rx = UarteRx::new(p.UARTE0, GpsIrqs, p.P1_12, cfg);
+        let en = _gps_enable;
+        embassy_futures::join::join(ble::maintain(context), gps::run(context, rx, en))
+    };
+    #[cfg(not(feature = "ble-gps"))]
+    let background = ble::maintain(context);
     let request = repeater
         .run(
             true,
             embassy_futures::join::join4(
                 ble::drive(sd, &vbus),
                 ble::run(sd, &server, context),
-                ble::maintain(context),
+                background,
                 async {
                     if let Some(usb) = &mut usb {
                         usb.run().await;

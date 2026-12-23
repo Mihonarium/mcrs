@@ -112,20 +112,20 @@ pub fn enable() -> (&'static Softdevice, Server) {
         }),
         ..Default::default()
     });
+    assert!(set_passkey(PIN.try_into().unwrap()));
+    let server = Server::new(sd).unwrap();
+    (sd, server)
+}
+fn set_passkey(pin: &'static [u8; 6]) -> bool {
     let opt = raw::ble_opt_t {
         gap_opt: raw::ble_gap_opt_t {
             passkey: raw::ble_gap_opt_passkey_t {
-                p_passkey: PIN.as_ptr(),
+                p_passkey: pin.as_ptr(),
             },
         },
     };
     // SAFETY: tag matches the union variant, PIN is six static ASCII digits.
-    assert_eq!(
-        unsafe { raw::sd_ble_opt_set(raw::BLE_GAP_OPTS_BLE_GAP_OPT_PASSKEY, &opt) },
-        0
-    );
-    let server = Server::new(sd).unwrap();
-    (sd, server)
+    unsafe { raw::sd_ble_opt_set(raw::BLE_GAP_OPTS_BLE_GAP_OPT_PASSKEY, &opt) == 0 }
 }
 fn authenticated(c: &Connection) -> bool {
     matches!(
@@ -188,6 +188,8 @@ pub async fn run<P: Platform, S: Storage>(
     // Keep the failed-attempt cooldown across connections, never the grant.
     #[cfg(feature = "ble-admin")]
     let mut admin = mcrs_repeater::app::phone_admin::Admin::default();
+    #[cfg(feature = "ble-service")]
+    let mut changed_pin = false;
     let id = ctx.public_key().await;
     let name = alloc::format!("MeshCore-P1-{:02X}{:02X}", id[0], id[1]);
     let mut scan = alloc::vec![name.len() as u8 + 1, 9];
@@ -277,6 +279,45 @@ pub async fn run<P: Platform, S: Storage>(
                         }
                         continue;
                     }
+                    #[cfg(feature = "ble-service")]
+                    if admin.allowed(ctx.platform.now_millis()) {
+                        if data.as_slice() == b"\x13reboot" {
+                            if ctx.status().outbound_queue_len != 0 {
+                                if !notify(&[1, 4]) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if notify(&[0]) {
+                                Timer::after_millis(250).await;
+                                ctx.platform.reboot()
+                            }
+                            break;
+                        }
+                        if let [37, a, b, d, e] = data.as_slice() {
+                            let pin = u32::from_le_bytes([*a, *b, *d, *e]);
+                            if changed_pin || !(100000..=999999).contains(&pin) {
+                                if !notify(&[1, 6]) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let bytes: [u8; 6] =
+                                alloc::format!("{pin:06}").as_bytes().try_into().unwrap();
+                            // One allocation per boot, retained for the S140 lifetime.
+                            changed_pin = true;
+                            if set_passkey(alloc::boxed::Box::leak(alloc::boxed::Box::new(bytes))) {
+                                critical_section::with(|cs| BOND.borrow(cs).set(None));
+                                let _ = notify(&[0]);
+                                Timer::after_millis(250).await;
+                                break;
+                            }
+                            if !notify(&[1, 4]) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     #[cfg(feature = "ble-admin")]
                     if let [22, _, ..] = data.as_slice() {
                         let repeat = ctx.with_config(|cfg| cfg.repeat_enabled()).await;
@@ -319,12 +360,19 @@ pub async fn run<P: Platform, S: Storage>(
                     && ctx.phone.borrow().as_ref().is_some_and(|a| a.waiting())
                 {
                     tickle = notify(&[0x83])
+                } else if started
+                    && let Some(frame) = ctx.phone.borrow_mut().as_mut().and_then(|a| a.log_frame())
+                {
+                    let _ = notify(&frame);
                 }
             }
         };
         let _ = embassy_futures::select::select(events, process).await;
         #[cfg(feature = "ble-admin")]
         admin.lock();
+        if let Some(app) = ctx.phone.borrow_mut().as_mut() {
+            app.disconnect()
+        }
         let _ = c.disconnect();
     }
 }

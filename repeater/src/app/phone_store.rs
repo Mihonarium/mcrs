@@ -1,10 +1,10 @@
-//! Two alternating 16 KiB snapshots. A four-byte commit word comes last.
+//! Two alternating 32 KiB snapshots. A four-byte commit word comes last.
 //! Settings, contact records and unread messages are one identity-bound unit.
 //! The checksum detects torn writes, not malicious modifications.
 use super::*;
 
-pub const SIZE: usize = 16384;
-const MAGIC: &[u8] = b"MCRSBLE1";
+pub const SIZE: usize = 32768;
+const MAGIC: &[u8] = b"MCRSBLE2";
 const END: &[u8] = b"DONE";
 const HEADER: usize = 48;
 
@@ -40,8 +40,40 @@ pub fn valid(data: &[u8]) -> Option<(u32, &[u8])> {
 }
 
 impl Companion {
+    pub(super) fn stored_bytes(&self) -> usize {
+        #[cfg(feature = "phone-room")]
+        let room = self.room.as_ref().map_or(0, |r| 33 + r.posts.storage_len());
+        #[cfg(not(feature = "phone-room"))]
+        let room = 0;
+        room + HEADER
+            + 4
+            + 32
+            + 1
+            + 1
+            + self.name.len()
+            + 4
+            + 11
+            + 8
+            + 16
+            + 1
+            + self.options.label.len()
+            + 5
+            + self
+                .channels
+                .iter()
+                .map(|c| 17 + c.name.len())
+                .sum::<usize>()
+            + 4
+            + self.contacts.len() * 152
+            + self
+                .inbox
+                .iter()
+                .filter(|m| !cli_reply(m))
+                .map(|m| 1 + m.len())
+                .sum::<usize>()
+    }
     pub fn snapshot(&self, seq: u32, bond: &[u8]) -> Option<Vec<u8>> {
-        if bond.len() > 64 {
+        if bond.len() > 64 || self.stored_bytes() + 64 > SIZE {
             return None;
         }
         let mut out = Vec::with_capacity(SIZE);
@@ -50,19 +82,34 @@ impl Companion {
         append(&mut out, bond);
         append(&mut out, self.name.as_bytes());
         out.extend([self.path_mode, self.info[47], self.auto[0], self.auto[1]]);
+        out.extend(&self.info[36..47]);
+        out.extend(self.options.rx.to_le_bytes());
+        out.extend(self.options.factor.to_le_bytes());
+        out.extend(self.options.scope);
+        append(&mut out, self.options.label.as_bytes());
+        out.push(self.options.gps as u8);
+        out.extend(self.options.interval.to_le_bytes());
         for ch in &self.channels {
             append(&mut out, ch.name.as_bytes());
             out.extend(&ch.key[..16])
         }
-        out.push(self.contacts.len() as u8);
+        out.extend((self.contacts.len() as u16).to_le_bytes());
         for c in &self.contacts {
             out.extend(c.record);
             out.extend(c.since.to_le_bytes())
         }
         let stored = self.inbox.iter().filter(|m| !cli_reply(m));
-        out.push(stored.clone().count() as u8);
+        out.extend((stored.clone().count() as u16).to_le_bytes());
         for msg in stored {
             append(&mut out, msg)
+        }
+        #[cfg(feature = "phone-room")]
+        if let Some(r) = self.room.as_ref() {
+            out.extend(r.id.public_key());
+            out.push(r.posts.len() as u8);
+            for record in r.posts.records() {
+                append(&mut out, &record)
+            }
         }
         let n = out.len() - HEADER;
         if out.len() > SIZE - 4 {
@@ -97,6 +144,20 @@ impl Companion {
         }
         self.info[47] = read(&mut s, 1)?[0];
         self.auto.copy_from_slice(read(&mut s, 2)?);
+        self.info[36..47].copy_from_slice(read(&mut s, 11)?);
+        if !cfg!(feature = "phone-admin") {
+            self.info[46] = 0;
+        }
+        self.options.rx = stamp(read(&mut s, 4)?);
+        self.options.factor = stamp(read(&mut s, 4)?);
+        self.options.scope.copy_from_slice(read(&mut s, 16)?);
+        let label = core::str::from_utf8(blob(&mut s)?).ok()?;
+        if label.len() > 30 || self.options.rx > 20000 || self.options.factor > 9000 {
+            return None;
+        }
+        self.options.label = label.into();
+        self.options.gps = read(&mut s, 1)?[0] == 1 && cfg!(feature = "phone-gps");
+        self.options.interval = stamp(read(&mut s, 4)?);
         for ch in &mut self.channels {
             let name = core::str::from_utf8(blob(&mut s)?).ok()?;
             if name.len() > 31 {
@@ -105,7 +166,7 @@ impl Companion {
             ch.name = name.into();
             ch.key[..16].copy_from_slice(read(&mut s, 16)?);
         }
-        let count = read(&mut s, 1)?[0] as usize;
+        let count = u16::from_le_bytes(read(&mut s, 2)?.try_into().ok()?) as usize;
         if count > CONTACTS {
             return None;
         }
@@ -117,7 +178,7 @@ impl Companion {
         if self.contacts.len() != count {
             return None;
         }
-        let count = read(&mut s, 1)?[0] as usize;
+        let count = u16::from_le_bytes(read(&mut s, 2)?.try_into().ok()?) as usize;
         if count > INBOX {
             return None;
         }
@@ -134,6 +195,22 @@ impl Companion {
             if !cli_reply(m) {
                 self.inbox.push_back(m.to_vec())
             }
+        }
+        #[cfg(feature = "phone-room")]
+        if !s.is_empty() {
+            let room = self.room.as_mut()?;
+            if read(&mut s, 32)? != room.id.public_key() {
+                return None;
+            }
+            let count = read(&mut s, 1)?[0];
+            if count > 32 {
+                return None;
+            }
+            let mut records = Vec::new();
+            for _ in 0..count {
+                records.push(blob(&mut s)?.to_vec());
+            }
+            room.restore(&records)?;
         }
         s.is_empty().then_some(bond)
     }
@@ -200,6 +277,13 @@ impl Companion {
         h.update([self.name.len() as u8]);
         h.update(self.name.as_bytes());
         h.update([self.path_mode, self.info[47], self.auto[0], self.auto[1]]);
+        h.update(&self.info[44..47]);
+        h.update(self.options.scope);
+        h.update(self.options.rx.to_le_bytes());
+        h.update(self.options.factor.to_le_bytes());
+        h.update([self.options.gps as u8, self.options.label.len() as u8]);
+        h.update(self.options.label.as_bytes());
+        h.update(self.options.interval.to_le_bytes());
         for c in &self.channels {
             h.update([c.name.len() as u8]);
             h.update(c.name.as_bytes());

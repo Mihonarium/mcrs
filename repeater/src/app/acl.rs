@@ -11,6 +11,14 @@ pub enum Role {
 pub struct Acl(Vec<([u8; 32], Role)>);
 
 impl Acl {
+    pub(super) fn append_admins(&self, out: &mut Vec<u8>) {
+        for (k, role) in &self.0 {
+            if *role == Role::Admin && out.len() + 7 <= 160 {
+                out.extend(&k[..6]);
+                out.push(mcrs_protocol::PERM_ACL_ADMIN)
+            }
+        }
+    }
     pub fn role(&self, key: &[u8; 32]) -> Option<Role> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, role)| *role)
     }

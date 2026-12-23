@@ -28,8 +28,8 @@ print(hashlib.sha256(token.encode("ascii")).hexdigest())
 PY
   )
   export MCRS_BLE_ADMIN_SHA256
-  cargo build --locked --release --no-default-features --features ble-admin --bin mcrs-solar-p1-ble
-  python3 ../../tools/check_p1_ble.py target/thumbv7em-none-eabi/release/mcrs-solar-p1-ble
+  cargo build --locked --profile ble --no-default-features --features ble-admin --bin mcrs-solar-p1-ble
+  python3 ../../tools/check_p1_ble.py target/thumbv7em-none-eabi/ble/mcrs-solar-p1-ble
 )
 ```
 
@@ -58,7 +58,13 @@ The local wire sequence is command 66 followed by UTF-8 text. Send `unlock <toke
 | Temporary relay controls | set repeat on/off, set congestion guard/off, set loop.detect minimal/moderate/strict/off, set multi.acks on/off, set flood.defer on/off |
 | Temporary settings | set name, set flood.max.unscoped, set flood.max.advert, set path.hash.mode, set tier, set advert.interval, set flood.advert.interval, set sensor.interval |
 
-See [the exact allowlist](repeater/src/app/phone_admin.rs). Local setters change runtime repeater state until reboot, even with ble-store. The chat name and path preferences are separate. No admin command can export credentials, change the identity, erase storage, invoke OTA or reboot locally.
+See [the exact allowlist](repeater/src/app/phone_admin.rs). Local setters change runtime repeater state until reboot, even with ble-store. The chat name and path preferences are separate. The command 66 allowlist cannot export credentials, change identity, erase storage, invoke OTA or reboot locally. With ble-room it also permits room status and room advert.
+
+## Separate bench service
+
+**Do not enable ble-service on a field unit.** It adds privileged operations outside command 66. A paired client with an active unlock can export the shared repeater private key, sign up to 8 KiB, inject radio frames through the scheduler, reboot and reset companion state. A copied key remains usable after lock or reboot. Use a disposable identity. Never publish a firmware image or record the BLE session.
+
+Import accepts a 64-byte expanded identity for the companion until reboot. It clears chat state and is unavailable in ble-store builds. The repeater retains its original identity. Reset restores boot identity and chat defaults without erasing repeater configuration, room history, old snapshots or the bond. A six-digit PIN change is permitted once per boot, forgets the current bond and disconnects. The compiled PIN returns on reboot. A reboot does not force unsaved data to flash.
 
 ## Boundaries
 
@@ -66,4 +72,4 @@ The lock also blocks login (including rooms), explicit remote CLI traffic, gener
 
 The radio and phone roles share one identity. A legacy type 1 command and reply are ambiguous. A pending command reserves one peer's next compatible response until timeout. Avoid simultaneous reciprocal administration. CLI replies are excluded from new inbox snapshots and discarded on reconnect. Old snapshots can still contain previous data. A scheduled operation can finish after locking. Pairing still grants ordinary chat, channel, clock and contact access.
 
-The hardware, phone UI, pairing and live multi-device behavior remain unverified. No flashing is part of these instructions.
+The optional management builds and physical phone UI remain unverified. No flashing is part of these instructions.

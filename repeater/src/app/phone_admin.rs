@@ -112,6 +112,15 @@ fn reply(text: &str) -> Vec<u8> {
 }
 
 async fn run<P: Platform, S: Storage>(ctx: &AppContext<P, S>, cmd: &str) -> String {
+    #[cfg(feature = "phone-room")]
+    if matches!(cmd, "room status" | "room advert") {
+        return ctx
+            .phone
+            .borrow()
+            .as_ref()
+            .map(|a| a.room_command(ctx, cmd))
+            .unwrap_or_default();
+    }
     if let Some(setting) = cmd.strip_prefix("set ") {
         let mut cfg = ctx.config.lock().await;
         let prior = periodic::intervals(&cfg);

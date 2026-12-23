@@ -94,6 +94,13 @@ impl Identity {
         }
     }
 
+    #[cfg(feature = "phone-service")]
+    pub(crate) fn service_key(&self) -> [u8; 64] {
+        let mut bytes = self.private_key.expanded_bytes();
+        bytes[0] &= 248;
+        bytes[31] = (bytes[31] & 63) | 64;
+        bytes
+    }
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         match &self.private_key {
             PrivateKey::Seed(seed) => SigningKey::from_bytes(seed).sign(message).to_bytes(),

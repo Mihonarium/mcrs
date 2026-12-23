@@ -504,7 +504,12 @@ async fn handle_authenticated_request<P: Platform, S: Storage>(
 ) -> Option<Vec<u8>> {
     let now_ms = context.platform.now_millis();
     let decrypted = decrypt_authenticated_payload(payload, context, now_ms).await?;
-    let plaintext = RequestPlaintext::decode(decrypted.unpadded()).ok()?;
+    let bytes = if cfg!(feature = "subscriptions") && decrypted.plaintext.get(4) == Some(&8) {
+        decrypted.plaintext.as_slice()
+    } else {
+        decrypted.unpadded()
+    };
+    let plaintext = RequestPlaintext::decode(bytes).ok()?;
     let responder_public_key = context.public_key().await;
 
     if !context
@@ -519,8 +524,14 @@ async fn handle_authenticated_request<P: Platform, S: Storage>(
         return None;
     }
 
-    let response_body =
-        handle_binary_request(&plaintext, context, now_ms, decrypted.privilege).await?;
+    let response_body = match plaintext.request_data.first() {
+        #[cfg(feature = "subscriptions")]
+        Some(8 | 9) if decrypted.privilege == super::remote::RemotePrivilege::Admin => {
+            super::subscriptions::handle(context, packet, &plaintext, decrypted.sender_pubkey)
+                .await?
+        }
+        _ => handle_binary_request(&plaintext, context, now_ms, decrypted.privilege).await?,
+    };
     if packet.route_type.is_flood() {
         let discovered_path = packet.normal_path()?.clone();
         let response = super::crypto::encode_path_response_packet(
@@ -587,6 +598,15 @@ async fn handle_binary_request<P: Platform, S: Storage>(
             }
             context.sensor_readings.borrow().encode_lpp(&mut response);
             Some(response)
+        }
+        5 if privilege == super::remote::RemotePrivilege::Admin
+            && request.request_data[1..].iter().all(|b| *b == 0) =>
+        {
+            let mut out = request.timestamp.to_le_bytes().to_vec();
+            context
+                .with_config(|c| c.acl().append_admins(&mut out))
+                .await;
+            Some(out)
         }
         REQ_TYPE_GET_NEIGHBOURS => {
             let mut response = Vec::new();

@@ -222,12 +222,12 @@ pub fn encode_path_response_packet(
     })
 }
 
-enum PayloadKindForEncoding {
+pub(super) enum PayloadKindForEncoding {
     Response,
     TextMessage,
 }
 
-fn encode_direct_payload(
+pub(super) fn encode_direct_payload(
     kind: PayloadKindForEncoding,
     shared_secret: &[u8; 32],
     requester_public_key: &[u8; 32],

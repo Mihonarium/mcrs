@@ -26,8 +26,10 @@ pub use littlefs::NrfStorage;
 #[cfg(not(feature = "ble"))]
 pub const HEAP_SIZE: usize = 72 * 1024;
 // Contact cache, bounded inbox and optional pair of snapshot buffers.
-#[cfg(feature = "ble")]
+#[cfg(all(feature = "ble", not(feature = "ble-large")))]
 pub const HEAP_SIZE: usize = 144 * 1024;
+#[cfg(feature = "ble-large")]
+pub const HEAP_SIZE: usize = 176 * 1024;
 const MEMORY_PROFILE: MemoryProfile = MemoryProfile::new(HEAP_SIZE, 8, 24, 64, 256);
 
 /// https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/master/src/main.c#L96

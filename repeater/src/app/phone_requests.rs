@@ -15,6 +15,7 @@ pub(super) struct Request {
 }
 pub(super) struct Session {
     pub peer: Key,
+    pub(super) telemetry: Option<([u8; 4], u64)>,
     period: u64,
     next: u64,
     expires: u64,
@@ -50,7 +51,7 @@ impl Companion {
             return Err(FULL);
         }
         let remember = matches!(kind, 26 | 57 | 2) && !self.managed.iter().any(|k| k == key);
-        if remember && self.managed.len() >= CONTACTS {
+        if remember && self.managed.len() >= CONTACTS.min(40) {
             return Err(FULL);
         }
         let tag = self.unique(&ctx.platform);
@@ -111,9 +112,23 @@ impl Companion {
         };
         let path = if kind == 52 { None } else { c.path() };
         let flood = path.is_none();
-        let packet = wire(payload, path, self.path_mode).ok_or(INVALID)?;
+        let packet = self.scoped(wire(payload, path, self.path_mode).ok_or(INVALID)?)?;
         let ms = 12000u32.max(self.radio.packet_airtime_ms(packet.len()) * 16);
         ctx.enqueue_outbound(packet).map_err(|_| FULL)?;
+        if kind == 50
+            && let Some(s) = self.sessions.iter_mut().find(|s| s.peer == key)
+        {
+            match extra {
+                [8, a, b, c, d, e, f, ..] => {
+                    s.telemetry = Some((
+                        [*a, *b, *c, *d],
+                        now + 1000 * u64::from(u16::from_le_bytes([*e, *f]).min(3600)),
+                    ))
+                }
+                [9, ..] => s.telemetry = None,
+                _ => {}
+            }
+        }
         if remember {
             self.managed.push(*c.key())
         }
@@ -139,6 +154,23 @@ impl Companion {
         path: Option<(&Path, &Path)>,
         now: u64,
     ) -> bool {
+        if data.len() >= 8
+            && self.sessions.iter().any(|s| {
+                s.peer == peer
+                    && s.expires > now
+                    && s.telemetry
+                        .is_some_and(|(tag, end)| end > now && tag == data[..4])
+            })
+            && !self
+                .pending
+                .iter()
+                .any(|q| q.peer == peer && q.tag == stamp(&data[..4]))
+        {
+            let mut frame = vec![0x8c, 0];
+            frame.extend(data);
+            self.push(frame);
+            return true;
+        }
         let Some(index) = self.pending.iter().position(|r| r.peer == peer) else {
             return false;
         };
@@ -171,6 +203,7 @@ impl Companion {
                 if frame[0] == 0x85 {
                     self.sessions.push(Session {
                         peer,
+                        telemetry: None,
                         period,
                         next: now + period,
                         expires: now + if period == 0 { 1800000 } else { 3 * period },
@@ -223,6 +256,8 @@ impl Companion {
         true
     }
     pub fn maintain<P: Platform, S: Storage>(&mut self, ctx: &AppContext<P, S>) {
+        #[cfg(feature = "phone-room")]
+        self.room_tick(ctx);
         let now = ctx.platform.now_millis();
         self.sessions.retain(|s| s.expires > now);
         self.pending.retain(|r| r.expires > now);

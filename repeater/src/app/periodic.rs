@@ -86,6 +86,8 @@ pub(crate) async fn run<P: Platform, S: Storage, T: Sensors>(
         } else if sensor_due || first_poll {
             let readings = sample_sensors(sensors, &mut delay).await;
             *context.sensor_readings.borrow_mut() = readings;
+            #[cfg(feature = "subscriptions")]
+            super::subscriptions::tick(context).await;
         }
         first_poll = false;
         if flood_due {
